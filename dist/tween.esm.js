@@ -424,6 +424,14 @@ var Tween = /** @class */ (function () {
         this._onEveryStartCallbackFired = false;
         this._id = Sequence.nextId();
         this._isChainStopped = false;
+        /**
+         * Latched once the tween has reached its terminal completion (either via
+         * natural playback or a forced `end()`). Used to make repeated `end()`
+         * calls idempotent: the completion contract (onComplete, chain handoff)
+         * must settle exactly once and a finished tween must never be re-activated.
+         * Reset by `start()` so a tween can be restarted.
+         */
+        this._isCompleted = false;
         this._propertiesAreSetUp = false;
         this._goToEnd = false;
         this._object = object;
@@ -489,6 +497,7 @@ var Tween = /** @class */ (function () {
         this._onStartCallbackFired = false;
         this._onEveryStartCallbackFired = false;
         this._isChainStopped = false;
+        this._isCompleted = false;
         this._startTime = time;
         this._startTime += this._delayTime;
         if (!this._propertiesAreSetUp || overrideStartingValues) {
@@ -597,9 +606,51 @@ var Tween = /** @class */ (function () {
         }
         return this;
     };
+    /**
+     * Forces the tween to converge to its terminal end immediately.
+     *
+     * Regardless of the current state — never started, still inside the
+     * initial delay, mid-flight, or cycling through repeats — `end()`
+     * commits the final property values, settles the start/repeat/complete
+     * callback contract in playback order, and performs the chain handoff
+     * exactly once. A tween that has already reached completion (naturally or
+     * via a previous `end()`) is left untouched: calling `end()` again is
+     * idempotent and must not re-emit callbacks, re-run chain handoff, or
+     * re-add the finished tween to the active set.
+     */
     Tween.prototype.end = function () {
-        this._goToEnd = true;
-        this.update(this._startTime + this._duration);
+        if (this._isCompleted) {
+            return this;
+        }
+        // A tween on which `start()` was never called has no initialized
+        // start values (`_setupProperties` never ran). Arm it through the
+        // normal start path so the forced finish can commit the configured
+        // end values instead of skipping every property.
+        if (!this._propertiesAreSetUp) {
+            this.start(0);
+        }
+        // An endless repeat schedule has no terminal cycle count; a forced
+        // end settles at the end of the current cycle and then completes.
+        if (!Number.isFinite(this._repeat)) {
+            this._repeat = 0;
+        }
+        // Drive the update loop one cycle boundary at a time. Feeding the
+        // exact boundary time makes each step consume a single cycle through
+        // the ordinary update contract (start/everyStart, property commit,
+        // onUpdate, repeat bookkeeping with yoyo swaps / relative offsets,
+        // and onRepeat), so all remaining finite repeats converge in this
+        // one call and the final step reaches the completion branch
+        // (onComplete + chained tween handoff).
+        var stepsRemaining = this._repeat + 1;
+        while (stepsRemaining > 0 && !this._isCompleted) {
+            stepsRemaining -= 1;
+            // `_goToEnd` lets the update bypass the "not playing" gate for a
+            // tween that was stopped before its forced end.
+            this._goToEnd = true;
+            if (!this.update(this._startTime + this._duration)) {
+                break;
+            }
+        }
         return this;
     };
     Tween.prototype.pause = function (time) {
@@ -751,7 +802,10 @@ var Tween = /** @class */ (function () {
         var calculateElapsedPortion = function () {
             if (_this._duration === 0)
                 return 1;
-            if (elapsedTime > totalTime) {
+            // Compare against absolute timestamps (rather than the subtraction
+            // `time - startTime`) so floating-point rounding at the exact end
+            // boundary cannot leave the tween one ULP short of completion.
+            if (time >= _this._startTime + totalTime) {
                 return 1;
             }
             var timesRepeated = Math.trunc(elapsedTime / durationAndDelay);
@@ -759,7 +813,7 @@ var Tween = /** @class */ (function () {
             // TODO use %?
             // const timeIntoCurrentRepeat = elapsedTime % durationAndDelay
             var portion = Math.min(timeIntoCurrentRepeat / _this._duration, 1);
-            if (portion === 0 && elapsedTime === _this._duration) {
+            if ((portion === 0 || 1 - portion <= Number.EPSILON) && time >= _this._startTime + _this._duration) {
                 return 1;
             }
             return portion;
@@ -771,7 +825,7 @@ var Tween = /** @class */ (function () {
         if (this._onUpdateCallback) {
             this._onUpdateCallback(this._object, elapsed);
         }
-        if (this._duration === 0 || elapsedTime >= this._duration) {
+        if (this._duration === 0 || time >= this._startTime + this._duration) {
             if (this._repeat > 0) {
                 var completeCount = Math.min(Math.trunc((elapsedTime - this._duration) / durationAndDelay) + 1, this._repeat);
                 if (isFinite(this._repeat)) {
@@ -801,6 +855,10 @@ var Tween = /** @class */ (function () {
                 return true;
             }
             else {
+                // Latch the terminal state before running the completion
+                // contract so a re-entrant `end()` from an onComplete
+                // callback cannot settle the tween a second time.
+                this._isCompleted = true;
                 if (this._onCompleteCallback) {
                     this._onCompleteCallback(this._object);
                 }

@@ -82,6 +82,14 @@ declare class Tween<T extends UnknownProps = any> {
     private _onStopCallback?;
     private _id;
     private _isChainStopped;
+    /**
+     * Latched once the tween has reached its terminal completion (either via
+     * natural playback or a forced `end()`). Used to make repeated `end()`
+     * calls idempotent: the completion contract (onComplete, chain handoff)
+     * must settle exactly once and a finished tween must never be re-activated.
+     * Reset by `start()` so a tween can be restarted.
+     */
+    private _isCompleted;
     private _propertiesAreSetUp;
     private _object;
     private _group?;
@@ -108,6 +116,18 @@ declare class Tween<T extends UnknownProps = any> {
     startFromCurrentValues(time?: number): this;
     private _setupProperties;
     stop(): this;
+    /**
+     * Forces the tween to converge to its terminal end immediately.
+     *
+     * Regardless of the current state — never started, still inside the
+     * initial delay, mid-flight, or cycling through repeats — `end()`
+     * commits the final property values, settles the start/repeat/complete
+     * callback contract in playback order, and performs the chain handoff
+     * exactly once. A tween that has already reached completion (naturally or
+     * via a previous `end()`) is left untouched: calling `end()` again is
+     * idempotent and must not re-emit callbacks, re-run chain handoff, or
+     * re-add the finished tween to the active set.
+     */
     end(): this;
     pause(time?: number): this;
     resume(time?: number): this;

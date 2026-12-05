@@ -1551,6 +1551,555 @@ export const tests = {
 		test.done()
 	},
 
+	// -----------------------------------------------------------------------
+	// Forced-end event contract.
+	//
+	// `end()` is a forced terminal convergence: for a tween that has not
+	// started, is inside its delay, is mid-flight, or is repeating, it must
+	// commit the final properties, settle the start/repeat/complete callback
+	// contract in playback order, and hand off to chained tweens exactly
+	// once. Repeated `end()` calls are idempotent and must not re-activate a
+	// finished tween or duplicate chain/group lifecycle. The natural
+	// update-driven completion flow is guarded by the legacy tests plus the
+	// regression test at the end of this block.
+	// -----------------------------------------------------------------------
+
+	'Forced end() on a never-started tween commits final values and settles the contract once'(test: Test): void {
+		const object = {x: 0, y: -50, z: 1000}
+		const target = {x: 50, y: 123, z: '+234'}
+		const events: string[] = []
+		const tween = new TWEEN.Tween(object).to(target, 1000)
+		trackTweenEvents(tween, events)
+
+		test.equal(tween.isPlaying(), false, 'a never-started tween is not playing')
+		test.deepEqual(events, [], 'no lifecycle events are emitted before end()')
+
+		tween.end()
+
+		// Property commit at the terminal frame, including relative values.
+		test.equal(object.x, 50)
+		test.equal(object.y, 123)
+		test.equal(object.z, 1234)
+		test.equal(tween.isPlaying(), false, 'forced end leaves the tween stopped')
+
+		// State contract for the unstarted state: start and every-start fire
+		// on the terminal frame, then the final update, then completion.
+		test.deepEqual(events, ['start', 'everyStart', 'update', 'complete'])
+		test.equal(countEvents(events, 'start'), 1, 'onStart fires exactly once')
+		test.equal(countEvents(events, 'everyStart'), 1, 'onEveryStart fires exactly once')
+		test.equal(countEvents(events, 'complete'), 1, 'onComplete fires exactly once')
+		test.equal(countEvents(events, 'stop'), 0, 'end() is a completion path, not a stop')
+
+		// Idempotent re-end: no new events, no property drift, no re-activation.
+		const settledEvents = events.slice()
+		tween.end()
+		tween.end()
+		test.deepEqual(events, settledEvents, 'repeated end() calls do not re-run the contract')
+		test.equal(object.x, 50)
+		test.equal(object.y, 123)
+		test.equal(object.z, 1234)
+		test.equal(tween.isPlaying(), false)
+
+		test.done()
+	},
+
+	'Forced end() converges delayed tweens whether end() precedes or falls inside the delay'(test: Test): void {
+		// (a) Never started but configured with a delay: end() skips the
+		// delay and still commits the final values (setup must be armed).
+		const delayedUnstarted = {x: 0}
+		const eventsA: string[] = []
+		const tweenA = new TWEEN.Tween(delayedUnstarted).to({x: 100}, 1000).delay(500)
+		trackTweenEvents(tweenA, eventsA)
+
+		tweenA.end()
+
+		test.equal(delayedUnstarted.x, 100, 'an unstarted delayed tween commits its final value')
+		test.deepEqual(eventsA, ['start', 'everyStart', 'update', 'complete'])
+		tweenA.end()
+		test.deepEqual(
+			eventsA,
+			['start', 'everyStart', 'update', 'complete'],
+			're-end stays idempotent for a delayed unstarted tween',
+		)
+
+		// (b) Started with a delay and only updated inside the delay window:
+		// the early return before the start contract must not block end().
+		const group = new TWEEN.Group()
+		const delayedInWindow = {x: 0}
+		const eventsB: string[] = []
+		const tweenB = new TWEEN.Tween(delayedInWindow, group).to({x: 100}, 1000).delay(500)
+		trackTweenEvents(tweenB, eventsB)
+
+		tweenB.start(0)
+		group.update(100)
+
+		test.equal(delayedInWindow.x, 0, 'still inside the delay window: no property progress')
+		test.deepEqual(eventsB, [], 'the delay window emits no start/update callbacks')
+
+		tweenB.end()
+
+		test.equal(delayedInWindow.x, 100, 'forced end commits past the delay')
+		test.deepEqual(
+			eventsB,
+			['start', 'everyStart', 'update', 'complete'],
+			'the in-delay tween converges with the terminal contract',
+		)
+		test.equal(group.getAll().length, 1, 'the group member is preserved')
+		test.ok(group.allStopped(), 'all group members are stopped after the forced end')
+
+		// A late group update (the rAF loop keeps calling update) must not
+		// revive the ended delayed tween or re-emit its contract.
+		const settledEventsB = eventsB.slice()
+		group.update(100000)
+		test.deepEqual(eventsB, settledEventsB, 'a late group update does not re-emit events')
+		test.equal(delayedInWindow.x, 100)
+		tweenB.end()
+		test.deepEqual(eventsB, settledEventsB, 'a final re-end stays idempotent')
+		test.equal(group.getAll().length, 1, 'group membership is stable')
+
+		test.done()
+	},
+
+	'Forced end() on a mid-flight tween commits the final values and repeated end stays idempotent'(test: Test): void {
+		const object = {x: 0}
+		const events: string[] = []
+		const tween = new TWEEN.Tween(object).to({x: 100}, 1000)
+		trackTweenEvents(tween, events)
+
+		tween.start(0)
+		tween.update(400)
+		toBeCloseTo(test, object.x, 40, 10)
+		test.deepEqual(events, ['start', 'everyStart', 'update'])
+
+		tween.end()
+
+		test.equal(object.x, 100, 'forced end commits the exact end value')
+		test.equal(tween.isPlaying(), false)
+		// The start events were already fired by the earlier frame, so the
+		// terminal step contributes only the final update and completion.
+		test.deepEqual(events, ['start', 'everyStart', 'update', 'update', 'complete'])
+		test.equal(countEvents(events, 'complete'), 1, 'onComplete fires exactly once')
+		test.equal(countEvents(events, 'update'), 2, 'one update per driven frame, including the terminal frame')
+
+		const settledEvents = events.slice()
+		tween.end()
+		tween.end()
+		test.deepEqual(events, settledEvents, 'repeated end() calls do not re-run the contract')
+		test.equal(object.x, 100)
+		test.equal(tween.isPlaying(), false)
+
+		// Later update calls (as a group/rAF loop would issue) must not
+		// restart or re-complete the ended tween when auto-start is off.
+		test.equal(tween.update(5000, false), false, 'update after completion returns false without auto-start')
+		test.deepEqual(events, settledEvents, 'post-end updates do not re-emit callbacks')
+		test.equal(object.x, 100)
+
+		test.done()
+	},
+
+	'Forced end() is exact with fractional start times and never drifts one ULP short of the final value'(
+		test: Test,
+	): void {
+		// With a fractional/large start time, `(start + duration) - start` can
+		// round one ULP below `duration`; the terminal boundary must still
+		// commit the exact targets and fire completion exactly once.
+		const object = {x: 0, y: -50, z: 1000}
+		const target = {x: 50, y: 123, z: '+234'}
+		const events: string[] = []
+		const tween = new TWEEN.Tween(object).to(target, 1000)
+		trackTweenEvents(tween, events)
+
+		tween.start(1234.56789)
+		tween.end()
+
+		test.equal(object.x, 50, 'fractional start time still commits the exact x end value')
+		test.equal(object.y, 123, 'fractional start time still commits the exact y end value')
+		test.equal(object.z, 1234, 'relative end values resolve exactly at the terminal frame')
+		test.deepEqual(events, ['start', 'everyStart', 'update', 'complete'])
+		test.equal(countEvents(events, 'complete'), 1)
+
+		tween.end()
+		test.deepEqual(
+			events,
+			['start', 'everyStart', 'update', 'complete'],
+			're-end stays idempotent under fractional timing',
+		)
+		test.equal(object.x, 50)
+		test.equal(object.y, 123)
+		test.equal(object.z, 1234)
+
+		test.done()
+	},
+
+	'Forced end() on a repeating tween converges every remaining cycle in order and reaches the true final value'(
+		test: Test,
+	): void {
+		// repeat(2) means three total cycles. A single end() must walk all
+		// remaining cycles through the ordinary repeat contract instead of
+		// stopping after one cycle.
+		const object = {x: 0}
+		const events: string[] = []
+		const tween = new TWEEN.Tween(object).to({x: 100}, 1000).repeat(2)
+		trackTweenEvents(tween, events)
+
+		tween.end()
+
+		test.equal(object.x, 100, 'the absolute target is reached after all cycles')
+		test.equal(tween.isPlaying(), false)
+		test.deepEqual(events, [
+			'start',
+			'everyStart',
+			'update',
+			'repeat',
+			'everyStart',
+			'update',
+			'repeat',
+			'everyStart',
+			'update',
+			'complete',
+		])
+		test.equal(countEvents(events, 'repeat'), 2, 'one onRepeat per consumed repeat cycle')
+		test.equal(countEvents(events, 'complete'), 1, 'the completion contract fires once after all cycles')
+
+		const settledEvents = events.slice()
+		tween.end()
+		tween.end()
+		test.deepEqual(events, settledEvents, 'repeated end() does not walk the cycles again')
+
+		// Relative end values accumulate across non-yoyo cycles: '+10' from 0
+		// with repeat(2) animates 0 -> 10 -> 20 -> 30.
+		const relative = {x: 0}
+		const relativeEvents: string[] = []
+		const relativeTween = new TWEEN.Tween(relative).to({x: '+10'}, 100).repeat(2)
+		trackTweenEvents(relativeTween, relativeEvents)
+
+		relativeTween.end()
+		test.equal(relative.x, 30, 'relative offsets accumulate across every forced cycle')
+		test.equal(countEvents(relativeEvents, 'repeat'), 2)
+		test.equal(countEvents(relativeEvents, 'complete'), 1)
+		relativeTween.end()
+		test.equal(relative.x, 30, 'idempotent end preserves the accumulated final value')
+
+		// Yoyo reverses direction each cycle: repeat(1) bounces 0 -> 100 -> 0,
+		// so the forced terminal value is the original start value.
+		const yoyo = {x: 0}
+		const yoyoEvents: string[] = []
+		const yoyoTween = new TWEEN.Tween(yoyo).to({x: 100}, 1000).repeat(1).yoyo(true)
+		trackTweenEvents(yoyoTween, yoyoEvents)
+
+		yoyoTween.end()
+		test.equal(yoyo.x, 0, 'the yoyo terminal cycle ends back at the start value')
+		test.deepEqual(yoyoEvents, ['start', 'everyStart', 'update', 'repeat', 'everyStart', 'update', 'complete'])
+		yoyoTween.end()
+		test.equal(yoyo.x, 0, 're-end preserves the yoyo terminal value')
+
+		// An infinite repeat schedule is terminated at the current cycle's
+		// end rather than driven forever.
+		const infinite = {x: 0}
+		const infiniteEvents: string[] = []
+		const infiniteTween = new TWEEN.Tween(infinite).to({x: 100}, 1000).repeat(Infinity)
+		trackTweenEvents(infiniteTween, infiniteEvents)
+
+		infiniteTween.end()
+		test.equal(infinite.x, 100)
+		test.equal(infiniteTween.isPlaying(), false)
+		test.deepEqual(
+			infiniteEvents,
+			['start', 'everyStart', 'update', 'complete'],
+			'infinite repeats collapse to one terminal completion',
+		)
+		infiniteTween.end()
+		test.deepEqual(
+			infiniteEvents,
+			['start', 'everyStart', 'update', 'complete'],
+			're-end on an infinite-repeat tween is idempotent',
+		)
+
+		test.done()
+	},
+
+	'Forced end() hands off a chained tween exactly once and the chain settles with ordered callbacks'(test: Test): void {
+		const parentObject = {x: 0}
+		const childObject = {y: 0}
+		const parent = new TWEEN.Tween(parentObject).to({x: 100}, 1000)
+		const child = new TWEEN.Tween(childObject).to({y: 200}, 1000)
+		parent.chain(child)
+
+		const events: string[] = []
+		trackTweenEvents(parent, events, 'P')
+		trackTweenEvents(child, events, 'C')
+
+		parent.end()
+
+		// The parent converges synchronously; the chain handoff arms the child
+		// at the parent's terminal time without running a child frame yet.
+		test.equal(parentObject.x, 100, 'parent reaches its final property')
+		test.deepEqual(
+			events,
+			['P:start', 'P:everyStart', 'P:update', 'P:complete'],
+			'parent settles its contract before any child event',
+		)
+		test.equal(child.isPlaying(), true, 'the chained tween was handed off and armed')
+		test.equal(childObject.y, 0, 'the child has not run a frame yet')
+		const parentTerminalTime = (parent as unknown as {_startTime: number})._startTime + parent.getDuration()
+		test.equal(parentTerminalTime, 1000, 'the unstarted parent was armed at time 0 and runs 1000ms')
+		test.equal(
+			(child as unknown as {_startTime: number})._startTime,
+			parentTerminalTime,
+			'the child starts exactly at the parent terminal time',
+		)
+
+		child.update(1000, false)
+		test.equal(childObject.y, 0, 'the child first frame at its start time commits start values')
+		test.deepEqual(events, ['P:start', 'P:everyStart', 'P:update', 'P:complete', 'C:start', 'C:everyStart', 'C:update'])
+
+		child.update(2000, false)
+		test.equal(childObject.y, 200, 'the chained child reaches its final property')
+		test.deepEqual(events, [
+			'P:start',
+			'P:everyStart',
+			'P:update',
+			'P:complete',
+			'C:start',
+			'C:everyStart',
+			'C:update',
+			'C:update',
+			'C:complete',
+		])
+		test.equal(countEvents(events, 'C:complete'), 1, 'the chained child completes exactly once')
+
+		// Ending either link again must not re-run the handoff or contracts.
+		const settledEvents = events.slice()
+		parent.end()
+		child.end()
+		child.update(5000, false)
+		test.deepEqual(events, settledEvents, 're-ending chain links is idempotent')
+		test.equal(parentObject.x, 100)
+		test.equal(childObject.y, 200)
+
+		test.done()
+	},
+
+	'Forced end() connects single tweens, a chain, and group updates into one ordered lifecycle'(test: Test): void {
+		const group = new TWEEN.Group()
+		const parentObject = {x: 0}
+		const childObject = {y: 0}
+		const parent = new TWEEN.Tween(parentObject, group).to({x: 100}, 1000)
+		const child = new TWEEN.Tween(childObject, group).to({y: 200}, 1000)
+		parent.chain(child)
+
+		const events: string[] = []
+		trackTweenEvents(parent, events, 'P')
+		trackTweenEvents(child, events, 'C')
+
+		parent.start(0)
+		group.update(400)
+
+		test.equal(parentObject.x, 40, 'parent is mid-flight before the forced end')
+		test.deepEqual(events, ['P:start', 'P:everyStart', 'P:update'])
+		test.equal(group.getAll().length, 2, 'both chain links are group members')
+
+		// Forced end of the parent converges the parent and performs the chain
+		// handoff; the child is armed but only advances on the next group update.
+		parent.end()
+
+		test.equal(parentObject.x, 100, 'parent final property committed by end()')
+		test.equal(childObject.y, 0, 'child properties wait for its own group frame')
+		test.equal(parent.isPlaying(), false)
+		test.equal(child.isPlaying(), true, 'chain handoff armed the child inside the group')
+		test.deepEqual(events, ['P:start', 'P:everyStart', 'P:update', 'P:update', 'P:complete'])
+
+		// Pump the group at the handoff time and then at the child terminal time.
+		group.update(1000)
+		test.equal(childObject.y, 0, 'child first group frame starts at its start value')
+		test.deepEqual(events, [
+			'P:start',
+			'P:everyStart',
+			'P:update',
+			'P:update',
+			'P:complete',
+			'C:start',
+			'C:everyStart',
+			'C:update',
+		])
+
+		group.update(2000)
+		test.equal(childObject.y, 200, 'group update drives the chained child to its final value')
+		test.deepEqual(events, [
+			'P:start',
+			'P:everyStart',
+			'P:update',
+			'P:update',
+			'P:complete',
+			'C:start',
+			'C:everyStart',
+			'C:update',
+			'C:update',
+			'C:complete',
+		])
+		test.equal(group.getAll().length, 2, 'preserve semantics keep both ended members in the group')
+		test.ok(group.allStopped(), 'the whole group lifecycle has converged')
+
+		// Idempotent sweep plus a late group update: nothing is re-activated.
+		const settledEvents = events.slice()
+		parent.end()
+		child.end()
+		group.update(5000)
+		test.deepEqual(events, settledEvents, 're-end and late group updates do not revive the chain')
+		test.equal(group.getAll().length, 2)
+		test.ok(group.allStopped())
+		test.equal(parentObject.x, 100)
+		test.equal(childObject.y, 200)
+
+		test.done()
+	},
+
+	'Forced end() converges every member of a mixed-state group without duplicating the active set'(test: Test): void {
+		const group = new TWEEN.Group()
+		const plainObject = {x: 0}
+		const delayedObject = {x: 0}
+		const repeatingObject = {x: 0}
+
+		const plain = new TWEEN.Tween(plainObject, group).to({x: 100}, 1000)
+		const delayed = new TWEEN.Tween(delayedObject, group).to({x: 100}, 1000).delay(500)
+		const repeating = new TWEEN.Tween(repeatingObject, group).to({x: 100}, 1000).repeat(2)
+
+		const plainEvents: string[] = []
+		const delayedEvents: string[] = []
+		const repeatingEvents: string[] = []
+		trackTweenEvents(plain, plainEvents, 'plain')
+		trackTweenEvents(delayed, delayedEvents, 'delayed')
+		trackTweenEvents(repeating, repeatingEvents, 'repeating')
+
+		// Bring each member to its characteristic state.
+		plain.start(0)
+		plain.update(400, false)
+		delayed.start(0)
+		delayed.update(100, false) // inside the 500ms delay
+		repeating.start(0)
+		repeating.update(400, false)
+
+		test.equal(group.getAll().length, 3, 'the group holds one member per tween')
+		test.equal(delayedObject.x, 0, 'the delayed member has not moved yet')
+
+		// Force-end every member: each converges according to its own state contract.
+		plain.end()
+		delayed.end()
+		repeating.end()
+
+		test.equal(plainObject.x, 100)
+		test.equal(delayedObject.x, 100)
+		test.equal(repeatingObject.x, 100)
+		test.equal(group.getAll().length, 3, 'no member is lost or duplicated by forced end')
+		test.ok(group.allStopped(), 'every group member has converged')
+		test.equal(countEvents(plainEvents, 'plain:complete'), 1)
+		test.equal(countEvents(delayedEvents, 'delayed:complete'), 1)
+		test.equal(countEvents(repeatingEvents, 'repeating:complete'), 1)
+		test.equal(countEvents(repeatingEvents, 'repeating:repeat'), 2, 'the repeating member walked its remaining cycles')
+
+		// Repeated end sweep and a late group update must keep the active set settled.
+		const settled = {
+			plain: plainEvents.slice(),
+			delayed: delayedEvents.slice(),
+			repeating: repeatingEvents.slice(),
+		}
+		plain.end()
+		delayed.end()
+		repeating.end()
+		group.update(100000)
+
+		test.deepEqual(plainEvents, settled.plain, 'plain member contract is idempotent')
+		test.deepEqual(delayedEvents, settled.delayed, 'delayed member contract is idempotent')
+		test.deepEqual(repeatingEvents, settled.repeating, 'repeating member contract is idempotent')
+		test.equal(group.getAll().length, 3, 'the group collection is unchanged')
+		test.ok(group.allStopped())
+		test.equal(plainObject.x, 100)
+		test.equal(delayedObject.x, 100)
+		test.equal(repeatingObject.x, 100)
+
+		test.done()
+	},
+
+	'Non-preserving group update removes finished tweens and idempotent end() does not re-add them'(test: Test): void {
+		const group = new TWEEN.Group()
+		const object = {x: 0}
+		const events: string[] = []
+		const tween = new TWEEN.Tween(object, group).to({x: 100}, 1000)
+		trackTweenEvents(tween, events)
+
+		tween.start(0)
+		// preserve=false is the legacy auto-remove behavior: a completed tween
+		// is dropped from the group's active collection by the update itself.
+		group.update(1000, false)
+
+		test.equal(object.x, 100)
+		test.equal(group.getAll().length, 0, 'the finished tween was removed from the group')
+		test.deepEqual(events, ['start', 'everyStart', 'update', 'complete'])
+		test.equal(countEvents(events, 'complete'), 1)
+
+		// Repeated end() on the completed, removed tween must not resurrect it,
+		// re-fire callbacks, or re-add it to any active collection.
+		tween.end()
+		tween.end()
+		test.deepEqual(events, ['start', 'everyStart', 'update', 'complete'])
+		test.equal(group.getAll().length, 0, 'repeated end() does not re-add the completed tween')
+		test.equal(tween.isPlaying(), false)
+		test.equal(object.x, 100)
+
+		test.done()
+	},
+
+	'Natural update-driven completion, chain ordering, and restart remain unaffected'(test: Test): void {
+		// Natural single-tween completion through a preserving group.
+		const group = new TWEEN.Group()
+		const object = {x: 0}
+		const events: string[] = []
+		const tween = new TWEEN.Tween(object, group).to({x: 100}, 1000)
+		trackTweenEvents(tween, events)
+
+		tween.start(0)
+		group.update(500)
+		test.equal(object.x, 50)
+		group.update(1000)
+		test.equal(object.x, 100)
+		test.deepEqual(events, ['start', 'everyStart', 'update', 'update', 'complete'])
+		test.equal(group.getAll().length, 1, 'default preserve keeps the naturally completed member')
+		test.ok(group.allStopped())
+
+		// Restarting a completed tween re-arms the terminal latch and runs the
+		// full contract a second time (the latch must not stick).
+		tween.start(0)
+		test.equal(tween.isPlaying(), true)
+		group.update(1000)
+		test.equal(object.x, 100)
+		test.equal(countEvents(events, 'start'), 2, 'onStart fires again on restart')
+		test.equal(countEvents(events, 'complete'), 2, 'a restarted tween completes again')
+
+		// Natural chain handoff ordering: parent completion runs before the
+		// chained child's first start frame in the same group batch.
+		const chainGroup = new TWEEN.Group()
+		const parentObject = {x: 0}
+		const childObject = {y: 0}
+		const parent = new TWEEN.Tween(parentObject, chainGroup).to({x: 10}, 1000)
+		const child = new TWEEN.Tween(childObject, chainGroup).to({y: 20}, 1000)
+		parent.chain(child)
+
+		const order: string[] = []
+		parent.onComplete(() => order.push('parent:complete'))
+		child.onStart(() => order.push('child:start'))
+
+		parent.start(0)
+		chainGroup.update(1000)
+		chainGroup.update(2000)
+
+		test.deepEqual(order, ['parent:complete', 'child:start'], 'natural chain handoff order is preserved')
+		test.equal(parentObject.x, 10)
+		test.equal(childObject.y, 20)
+		test.ok(chainGroup.allStopped())
+
+		test.done()
+	},
+
 	'Test delay adds delay before each repeat'(test: Test): void {
 		// If repeatDelay isn't specified then delay is used since
 		// that's the way it worked before repeatDelay was added.
@@ -2764,6 +3313,30 @@ actual : ${numberA}
 expect : ${numberB}
 diff : ${diff}`,
 	)
+}
+
+/**
+ * Subscribes every lifecycle callback of a tween to an ordered event log.
+ * With a `label`, entries are prefixed (`'P:complete'`) so several linked
+ * tweens (chain / group) can share one log and assert cross-tween order.
+ */
+function trackTweenEvents(tween: TWEEN.Tween<any>, events: string[], label?: string): void {
+	const prefix = label === undefined ? '' : `${label}:`
+	const record = (name: string) => (): void => {
+		events.push(`${prefix}${name}`)
+	}
+
+	tween.onStart(record('start'))
+	tween.onEveryStart(record('everyStart'))
+	tween.onRepeat(record('repeat'))
+	tween.onComplete(record('complete'))
+	tween.onStop(record('stop'))
+	tween.onUpdate(record('update'))
+}
+
+/** Counts log entries for a lifecycle event, optionally with a `label:` prefix. */
+function countEvents(events: string[], eventName: string): number {
+	return events.filter(event => event === eventName || event.endsWith(`:${eventName}`)).length
 }
 
 // TODO test that starting and stopping a tween multiple times doesn't cause

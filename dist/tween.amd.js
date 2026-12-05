@@ -775,6 +775,32 @@ define(['exports'], (function (exports) { 'use strict';
             }
             if (this._duration === 0 || elapsedTime >= this._duration) {
                 if (this._repeat > 0) {
+                    // When a frame is skipped (or `update()` is called with a time far
+                    // ahead), a single update can jump past the end of every remaining
+                    // repeat. In that case the tween is logically finished: complete it
+                    // right away and hand off to the chained tweens, instead of pushing
+                    // the start time to "now" and waiting for another update cycle.
+                    // This only applies while repeats remain, so zero-duration tweens
+                    // without a repeat stay on the regular completion path (f.e. end()).
+                    if (elapsedTime >= totalTime) {
+                        this._repeat = 0;
+                        if (this._onCompleteCallback) {
+                            this._onCompleteCallback(this._object);
+                        }
+                        // The logical end time of the whole tween. It has to be derived
+                        // from `totalTime` instead of `this._startTime + this._duration`,
+                        // because `_startTime` is moved forward on every repeat, so the
+                        // latter only points at the start of the last repeat.
+                        var endTime = this._startTime + totalTime;
+                        for (var i = 0, numChainedTweens = this._chainedTweens.length; i < numChainedTweens; i++) {
+                            // Start the chained tweens at the logical end time of this
+                            // tween, so they inherit the time remaining in the current
+                            // frame instead of waiting again from the current time.
+                            this._chainedTweens[i].start(endTime, false);
+                        }
+                        this._isPlaying = false;
+                        return false;
+                    }
                     var completeCount = Math.min(Math.trunc((elapsedTime - this._duration) / durationAndDelay) + 1, this._repeat);
                     if (isFinite(this._repeat)) {
                         this._repeat -= completeCount;

@@ -1491,6 +1491,161 @@ export const tests = {
 		test.done()
 	},
 
+	'Test TWEEN.Tween.chain hands off across a dropped frame'(test: Test): void {
+		TWEEN.removeAll()
+
+		const obj = {x: 0}
+		const first = new TWEEN.Tween(obj, true).to({x: 100}, 1000)
+		const next = new TWEEN.Tween(obj, true).to({x: 200}, 1000)
+
+		first.chain(next)
+		first.start(0)
+
+		TWEEN.update(0)
+		test.equal(obj.x, 0)
+		test.ok(first.isPlaying())
+		test.ok(!next.isPlaying())
+
+		// The frame at t=1000 is dropped: a single update jumps past the
+		// logical end time of the first tween.
+		TWEEN.update(1500)
+
+		test.ok(!first.isPlaying(), 'the first tween completes within the dropped-frame update')
+		test.ok(next.isPlaying(), 'the chained tween starts within the same update')
+		// The chained tween starts at the logical end time (1000), therefore it
+		// inherits the remaining 500ms instead of waiting again from t=1500.
+		test.equal(obj.x, 150)
+
+		TWEEN.update(2000)
+		test.equal(obj.x, 200)
+		test.ok(!next.isPlaying())
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.chain with a repeating tween hands off across a dropped frame'(test: Test): void {
+		TWEEN.removeAll()
+
+		const obj = {x: 0}
+		// Plays twice, logical end time is 2000.
+		const first = new TWEEN.Tween(obj, true).to({x: 100}, 1000).repeat(1)
+		const next = new TWEEN.Tween(obj, true).to({x: 200}, 1000)
+
+		first.chain(next)
+		first.start(0)
+
+		// Drive the tweens directly so a dropped-frame update only advances the
+		// first tween once, without the group's batch loop fast-forwarding the
+		// whole chain in the same call.
+		first.update(0)
+		test.ok(first.isPlaying())
+		test.ok(!next.isPlaying())
+
+		// One update skips every remaining repeat and lands past the logical end.
+		const stillPlaying = first.update(2500)
+
+		test.equal(stillPlaying, false, 'the repeating tween finishes within the dropped-frame update')
+		test.ok(!first.isPlaying())
+		test.ok(next.isPlaying(), 'the chained tween starts within the same update')
+		// The chained tween has only been started, not updated yet.
+		test.equal(obj.x, 100)
+
+		// Updating the chained tween with the same (dropped-frame) time must make
+		// it begin at the logical end time 2000: it inherits the remaining 500ms
+		// instead of waiting again from t=2500.
+		next.update(2500)
+		test.equal(obj.x, 150)
+
+		next.update(3000)
+		test.equal(obj.x, 200)
+		test.ok(!next.isPlaying())
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.chain with repeatDelay hands off at the logical end time'(test: Test): void {
+		TWEEN.removeAll()
+
+		const obj = {x: 0}
+		// 0..1000 play, 1000..1500 repeat delay, 1500..2500 play -> logical end 2500.
+		const first = new TWEEN.Tween(obj, true).to({x: 100}, 1000).repeat(1).repeatDelay(500)
+		const next = new TWEEN.Tween(obj, true).to({x: 200}, 1000)
+
+		first.chain(next)
+		first.start(0)
+
+		first.update(0)
+		first.update(3000)
+
+		test.ok(!first.isPlaying())
+		test.ok(next.isPlaying())
+		// The chained tween has only been started, not updated yet.
+		test.equal(obj.x, 100)
+
+		// Updated at the same dropped-frame time, it starts from the logical end
+		// time 2500 and therefore has 500ms left in this frame.
+		next.update(3000)
+		test.equal(obj.x, 150)
+
+		next.update(3500)
+		test.equal(obj.x, 200)
+		test.ok(!next.isPlaying())
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.chain with a yoyo tween hands off across a dropped frame'(test: Test): void {
+		TWEEN.removeAll()
+
+		const obj = {x: 0}
+		// Forward 0..1000 then backward 1000..2000, logical end time 2000.
+		const first = new TWEEN.Tween(obj, true).to({x: 100}, 1000).repeat(1).yoyo(true)
+		const next = new TWEEN.Tween(obj, true).to({x: 200}, 1000)
+
+		first.chain(next)
+		first.start(0)
+
+		first.update(0)
+		first.update(2500)
+
+		test.ok(!first.isPlaying())
+		test.ok(next.isPlaying())
+		// After the yoyo the object is back at 0; next starts at 2000 and inherits
+		// the remaining 500ms, so it is halfway to 200.
+		test.equal(obj.x, 100)
+
+		next.update(3000)
+		test.equal(obj.x, 200)
+		test.ok(!next.isPlaying())
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.chain dropped-frame handoff is blocked after manual stop'(test: Test): void {
+		TWEEN.removeAll()
+
+		const obj = {x: 0}
+		const first = new TWEEN.Tween(obj, true).to({x: 100}, 1000).repeat(1)
+		const next = new TWEEN.Tween(obj, true).to({x: 200}, 1000)
+
+		first.chain(next)
+		first.start(0)
+
+		TWEEN.update(500)
+		test.equal(obj.x, 50)
+
+		first.stop()
+		test.ok(!first.isPlaying())
+		test.ok(!next.isPlaying())
+
+		// A later dropped-frame update must not secretly start the chain.
+		TWEEN.update(5000)
+		test.equal(obj.x, 50, 'the stopped tweens do not keep playing')
+		test.ok(!next.isPlaying())
+
+		test.done()
+	},
+
 	'Test that TWEEN.Tween.end sets the final values.'(test: Test): void {
 		const object1 = {x: 0, y: -50, z: 1000}
 		const target1 = {x: 50, y: 123, z: '+234'}

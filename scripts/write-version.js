@@ -1,5 +1,6 @@
 import fs from 'fs'
-import pkg from '../package.json' assert {type: 'json'}
+
+const pkg = JSON.parse(fs.readFileSync('./package.json', 'utf8'))
 
 const {version} = pkg
 

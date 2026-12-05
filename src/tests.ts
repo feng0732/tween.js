@@ -829,6 +829,474 @@ export const tests = {
 		test.done()
 	},
 
+	// -----------------------------------------------------------------------
+	// Closed CatmullRom seam contract.
+	//
+	// A closed trajectory is expressed as an interpolation list whose first
+	// and last control values are equal. Tween prepends the live starting
+	// value of the animated property to the target array, so a tween such as
+	//
+	//   const position = {x: x0}
+	//   new TWEEN.Tween(position).to({x: [p1, p2, x0]}, duration)
+	//       .interpolation(TWEEN.Interpolation.CatmullRom)
+	//
+	// feeds CatmullRom the vector [x0, p1, p2, x0] for which v[0] === v[m]
+	// (m = v.length - 1). The tests below pin one shared boundary semantics
+	// across the pure interpolator, the per-frame time updater, overshooting
+	// easings, yoyo/reverse playback and the completion/end callbacks, while
+	// locking the legacy open-path results.
+	// -----------------------------------------------------------------------
+
+	'Test TWEEN.Interpolation.CatmullRom closed seam returns to the start with matching position and tangent'(
+		test: Test,
+	): void {
+		const CR = TWEEN.Interpolation.CatmullRom
+		// Canonical closed vector: three segments, closing duplicate of v[0].
+		const v = [0, 1, 2, 0]
+		const m = v.length - 1
+
+		// Both ends of the nominal parameter period sample the seam point.
+		test.equal(CR(v, 0), v[0], 'k=0 must sample the first control point')
+		test.equal(CR(v, 1), v[m], 'k=1 must sample the closing duplicate')
+		test.equal(v[0], v[m], 'a closed vector repeats its start as its last value')
+
+		// Every segment joint passes through its control point exactly.
+		test.equal(CR(v, 1 / m), v[1], 'the first interior control point is interpolated')
+		test.equal(CR(v, 2 / m), v[2], 'the second interior control point is interpolated')
+
+		// Concrete regression pins for the closed-branch sampling.
+		closeWithin(test, CR(v, 0.25), 0.6796875, 1e-12, 'closed value at k=0.25')
+		closeWithin(test, CR(v, 0.5), 1.6875, 1e-12, 'closed value at k=0.5')
+		closeWithin(test, CR(v, 0.75), 1.640625, 1e-12, 'closed value at k=0.75')
+
+		// Position continuity (C0) across the seam: frames immediately before
+		// k=1 and immediately after k=0 converge to the start point.
+		closeWithin(test, CR(v, 1 - 1e-6), v[0], 1e-4, 'position just before the seam')
+		closeWithin(test, CR(v, 1e-6), v[0], 1e-4, 'position just after the seam')
+
+		// Tangent continuity (C1): the seam tangent built from the two
+		// neighbouring control points is m * (v[1] - v[m-1]) / 2 on both
+		// adjacent segments; a central difference crossing the seam must agree.
+		const seamTangent = closedCatmullRomSeamTangent(v)
+		const numericalTangent = numericalClosedSeamTangent(v)
+		closeWithin(
+			test,
+			numericalTangent,
+			seamTangent,
+			Math.max(1e-6, Math.abs(seamTangent) * 1e-3),
+			`seam tangent must be continuous (numerical=${numericalTangent}, analytic=${seamTangent})`,
+		)
+
+		// The same contract holds for a scaled, nonzero-offset loop shaped like
+		// the array-interpolation example ([x0, xMax, xMid, x0]).
+		const scaled = [40, 200, 120, 40]
+		const scaledTangent = closedCatmullRomSeamTangent(scaled)
+		closeWithin(test, CR(scaled, 0), 40, 0, 'scaled loop starts at its start')
+		closeWithin(test, CR(scaled, 1), 40, 0, 'scaled loop ends at its start')
+		closeWithin(
+			test,
+			numericalClosedSeamTangent(scaled),
+			scaledTangent,
+			Math.max(1e-6, Math.abs(scaledTangent) * 1e-3),
+			`scaled seam tangent must be continuous (numerical=${numericalClosedSeamTangent(scaled)}, analytic=${scaledTangent})`,
+		)
+
+		test.done()
+	},
+
+	'Test TWEEN.Interpolation.CatmullRom closed seam extends periodically for parameters outside [0,1]'(
+		test: Test,
+	): void {
+		const CR = TWEEN.Interpolation.CatmullRom
+		const v = [0, 1, 2, 0]
+
+		// Integer periods land exactly on the seam, on either side.
+		test.equal(CR(v, 2), 0, 'k=2 wraps to the seam')
+		test.equal(CR(v, -2), 0, 'k=-2 wraps to the seam')
+		test.equal(CR(v, 1), 0, 'k=1 is the seam')
+		test.equal(CR(v, -1), 0, 'k=-1 is the seam')
+
+		// Out-of-range parameters are the periodic continuation of the loop,
+		// never out-of-range array accesses that produce NaN.
+		closeWithin(test, CR(v, 1.25), CR(v, 0.25), 1e-12, 'k=1.25 equals k=0.25')
+		closeWithin(test, CR(v, 1.5), CR(v, 0.5), 1e-12, 'k=1.5 equals k=0.5')
+		closeWithin(test, CR(v, -0.25), CR(v, 0.75), 1e-12, 'k=-0.25 continues at k=0.75')
+		closeWithin(test, CR(v, -0.5), CR(v, 0.5), 1e-12, 'k=-0.5 continues at k=0.5')
+		closeWithin(test, CR(v, -1.5), CR(v, 0.5), 1e-12, 'k=-1.5 wraps to k=0.5')
+
+		// The negative extension used by reverse sampling keeps its historical
+		// mapping CR(v, -d) === CR(v, 1 - d).
+		for (const d of [0.01, 0.1, 0.25, 0.37, 0.7, 0.99]) {
+			closeWithin(test, CR(v, -d), CR(v, 1 - d), 1e-12, `negative extension at d=${d}`)
+		}
+
+		// Dense sweep well beyond one period on both sides: every result must
+		// be finite and the function must repeat with period 1.
+		const vectors = [
+			[0, 1, 2, 0],
+			[40, 200, 120, 40],
+			[1, 2, 3, 4, 1],
+			[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0],
+		]
+		for (const vector of vectors) {
+			for (let i = -30; i <= 40; i += 1) {
+				const k = i / 10
+				const value = CR(vector, k)
+				finiteOk(test, value, `closed extension finite for v=[${vector.join(',')}] k=${k}`)
+				closeWithin(test, value, CR(vector, k - 1), 1e-8, `period-1 identity for v=[${vector.join(',')}] k=${k}`)
+			}
+		}
+
+		test.done()
+	},
+
+	'Test TWEEN.Interpolation.CatmullRom closed seam tolerates degenerate and repeated control points'(test: Test): void {
+		const CR = TWEEN.Interpolation.CatmullRom
+
+		// A single control point (m === 0) is a constant, finite trajectory.
+		for (const k of [0, 0.5, 1, 1.5, 2, -0.5, -1, -2.5]) {
+			test.equal(CR([9], k), 9, `single control point stays constant at k=${k}`)
+		}
+
+		// Fully coincident control points produce the constant value everywhere,
+		// including parameters outside [0, 1] that previously hit NaN indices.
+		for (const k of [-3, -1.25, -0.5, 0, 0.5, 1, 1.25, 2, 3.5]) {
+			test.equal(CR([5, 5, 5, 5], k), 5, `all-equal loop stays constant at k=${k}`)
+			test.equal(CR([0, 0, 0, 0], k), 0, `all-zero loop stays constant at k=${k}`)
+		}
+
+		// Repeated adjacent control points create zero-length segments but the
+		// spline must stay finite and still close on the start point.
+		const repeated = [
+			[0, 1, 1, 0],
+			[0, 0, 100, 0],
+			[2, 2, 5, 5, 2],
+			[7, 7, 7, 8, 8, 7],
+		]
+		for (const v of repeated) {
+			const m = v.length - 1
+			test.equal(CR(v, 0), v[0], `repeated loop starts at v[0] for [${v.join(',')}]`)
+			test.equal(CR(v, 1), v[m], `repeated loop closes at v[m] for [${v.join(',')}]`)
+			for (let i = -25; i <= 35; i += 1) {
+				const k = i / 10
+				finiteOk(test, CR(v, k), `repeated controls finite for [${v.join(',')}] k=${k}`)
+			}
+		}
+
+		test.done()
+	},
+
+	'Test TWEEN.Interpolation.CatmullRom open path preserves its legacy values and boundary extrapolation'(
+		test: Test,
+	): void {
+		const CR = TWEEN.Interpolation.CatmullRom
+		const open = [0, Math.PI, Math.SQRT2, Math.E]
+
+		// The existing start/end contract for an open list.
+		test.equal(CR(open, 0), open[0], 'open path starts at values[0]')
+		test.equal(CR(open, 1), open[open.length - 1], 'open path ends at values[last]')
+
+		// Pinned sampled values that guard the original open-branch arithmetic.
+		toBeCloseTo(test, CR(open, Math.LOG10E), 2.879802635590904, 14)
+		toBeCloseTo(test, CR(open, 0.25), 2.6249129881805406, 12)
+		toBeCloseTo(test, CR(open, 0.5), 2.392748382200434, 12)
+
+		// The open branch keeps its endpoint-tangent extrapolation outside [0,1].
+		closeWithin(test, CR(open, -0.25), -2.5034566458293663, 1e-12, 'open k<0 extrapolation pin')
+		closeWithin(test, CR(open, 1.25), 3.757461227996287, 1e-12, 'open k>1 extrapolation pin')
+		for (const k of [-2, -1.5, -0.1, 1.1, 1.5, 2]) {
+			finiteOk(test, CR(open, k), `open extrapolation finite at k=${k}`)
+		}
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween closed CatmullRom path: frame updates share the interpolator seam contract and fire onComplete at the start'(
+		test: Test,
+	): void {
+		TWEEN.removeAll()
+
+		const CR = TWEEN.Interpolation.CatmullRom
+		// Live start P0=(40,80); the target lists name P1, P2 and the explicit
+		// closing duplicate P0. Setup prepends the live start value, yielding
+		// the closed vectors [40,200,160,40] and [80,40,160,80].
+		const position = {x: 40, y: 80}
+		const target = {x: [200, 160, 40], y: [40, 160, 80]}
+		const closedX = [40, 200, 160, 40]
+		const closedY = [80, 40, 160, 80]
+		const duration = 1000
+		const frames: Array<{t: number; x: number; y: number}> = []
+		let startCount = 0
+		let completeCount = 0
+		let completedObject: unknown = null
+
+		const tween = new TWEEN.Tween(position)
+			.to(target, duration)
+			.interpolation(CR)
+			.easing(TWEEN.Easing.Linear.None)
+			.onStart(() => {
+				startCount += 1
+			})
+			.onComplete(object => {
+				completeCount += 1
+				completedObject = object
+			})
+
+		tween.start(0)
+		for (let i = 0; i <= 40; i += 1) {
+			const frameTime = i * 25
+			tween.update(frameTime)
+			frames.push({t: frameTime, x: position.x, y: position.y})
+		}
+
+		// The updater and the pure interpolator must agree frame by frame: the
+		// time portion is the k handed to CatmullRom for Linear easing.
+		for (const frame of frames) {
+			const k = frame.t / duration
+			finiteOk(test, frame.x, `animated x finite at t=${frame.t}`)
+			finiteOk(test, frame.y, `animated y finite at t=${frame.t}`)
+			closeWithin(test, frame.x, CR(closedX, k), 1e-10, `animated x at t=${frame.t} equals CR(closedX, ${k})`)
+			closeWithin(test, frame.y, CR(closedY, k), 1e-10, `animated y at t=${frame.t} equals CR(closedY, ${k})`)
+		}
+
+		test.equal(startCount, 1, 'onStart fires exactly once')
+		test.equal(completeCount, 1, 'onComplete fires exactly once when the loop finishes')
+		test.ok(completedObject === position, 'onComplete receives the animated object')
+		test.ok(!tween.isPlaying(), 'the tween is no longer playing after completion')
+
+		// The terminal frame is the seam: the closed trajectory is back where
+		// it started, in both coordinates.
+		closeWithin(test, position.x, 40, 1e-9, 'completed closed path returns to start x')
+		closeWithin(test, position.y, 80, 1e-9, 'completed closed path returns to start y')
+		const lastFrame = frames[frames.length - 1]
+		closeWithin(test, lastFrame.x, 40, 1e-9, 'last on-update frame x is the seam')
+		closeWithin(test, lastFrame.y, 80, 1e-9, 'last on-update frame y is the seam')
+
+		// No teleport across the seam: the final 25 ms step stays at the scale
+		// of the local seam tangent rather than jumping to a different point.
+		const previousFrame = frames[frames.length - 2]
+		const seamStep = Math.hypot(lastFrame.x - previousFrame.x, lastFrame.y - previousFrame.y)
+		finiteOk(test, seamStep, 'seam frame step is finite')
+		test.ok(seamStep < 12, `the final seam step (${seamStep.toFixed(3)}) is continuous, not a jump`)
+
+		TWEEN.removeAll()
+		test.done()
+	},
+
+	'Test TWEEN.Tween closed CatmullRom path: overshoot easing drives out-of-range k and the seam extension keeps frames finite'(
+		test: Test,
+	): void {
+		const CR = TWEEN.Interpolation.CatmullRom
+		// Ten waypoints around a loop plus the explicit closing duplicate of
+		// the start point (the shape used by examples/06_array_interpolation).
+		const waypointX = [200, 230, 190, 150, 90, 50, 40, 70, 110, 180]
+		const waypointY = [40, 90, 150, 190, 200, 170, 110, 60, 25, 20]
+		const startX = 120
+		const startY = 30
+		const duration = 2000
+
+		const runWithEasing = (easing: (amount: number) => number, label: string) => {
+			const position = {x: startX, y: startY}
+			const samples: Array<{t: number; x: number; y: number}> = []
+			let completeCount = 0
+			const tween = new TWEEN.Tween(position)
+				.to({x: waypointX.concat([startX]), y: waypointY.concat([startY])}, duration)
+				.interpolation(CR)
+				.easing(easing)
+				.onComplete(() => {
+					completeCount += 1
+				})
+			tween.start(0)
+			for (let i = 0; i <= 125; i += 1) {
+				const frameTime = i * 16
+				tween.update(frameTime)
+				samples.push({t: frameTime, x: position.x, y: position.y})
+			}
+			return {position, samples, completeCount, label}
+		}
+
+		// The selected easings genuinely sample k outside [0, 1] on this frame
+		// grid (Back.Out overshoots past 1; Elastic.Out oscillates past 1).
+		let maxBackK = 0
+		let maxElasticK = 0
+		for (let i = 0; i <= 125; i += 1) {
+			const portion = (i * 16) / duration
+			maxBackK = Math.max(maxBackK, TWEEN.Easing.Back.Out(portion))
+			maxElasticK = Math.max(maxElasticK, TWEEN.Easing.Elastic.Out(portion))
+		}
+		test.ok(maxBackK > 1, `Back.Out exercises k>1 (max=${maxBackK})`)
+		test.ok(maxElasticK > 1, `Elastic.Out exercises k>1 (max=${maxElasticK})`)
+
+		for (const result of [
+			runWithEasing(TWEEN.Easing.Back.Out, 'Back.Out'),
+			runWithEasing(TWEEN.Easing.Elastic.Out, 'Elastic.Out'),
+		]) {
+			const bad = result.samples.filter(sample => !Number.isFinite(sample.x) || !Number.isFinite(sample.y))
+			test.equal(bad.length, 0, `${result.label}: every cross-frame sample is finite`)
+			if (bad.length > 0) {
+				test.ok(false, `${result.label}: first non-finite sample at t=${bad[0].t} x=${bad[0].x} y=${bad[0].y}`)
+			}
+			test.equal(result.completeCount, 1, `${result.label}: onComplete fires once`)
+			closeWithin(test, result.position.x, startX, 1e-6, `${result.label}: completes at the seam start x`)
+			closeWithin(test, result.position.y, startY, 1e-6, `${result.label}: completes at the seam start y`)
+		}
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween closed CatmullRom yoyo reverse: the reverse pass retraces the loop and shares the seam endpoint'(
+		test: Test,
+	): void {
+		const CR = TWEEN.Interpolation.CatmullRom
+		// Interpolator-level reverse identity: reversing the closed control
+		// list traverses the same spline backwards, i.e. CR(F, 1-k) ≈ CR(reverse(F), k).
+		const forwardVector = [0, 1, 2, 3, 0]
+		const reversedVector = forwardVector.slice().reverse()
+		for (const k of [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]) {
+			closeWithin(test, CR(forwardVector, 1 - k), CR(reversedVector, k), 1e-10, `reverse-list identity at k=${k}`)
+		}
+
+		// Animator-level yoyo contract: forward pass 0..1000 ms, reverse pass
+		// 1000..2000 ms over the same closed loop.
+		const position = {x: 0, y: 0}
+		const duration = 1000
+		const frames: Array<{t: number; x: number; y: number}> = []
+		let repeatCount = 0
+		let completeCount = 0
+		const tween = new TWEEN.Tween(position)
+			.to({x: [100, 100, 0], y: [0, 100, 0]}, duration)
+			.interpolation(CR)
+			.easing(TWEEN.Easing.Linear.None)
+			.repeat(1)
+			.yoyo(true)
+			.onRepeat(() => {
+				repeatCount += 1
+			})
+			.onComplete(() => {
+				completeCount += 1
+			})
+
+		tween.start(0)
+		for (let i = 0; i <= 80; i += 1) {
+			const frameTime = i * 25
+			tween.update(frameTime)
+			frames.push({t: frameTime, x: position.x, y: position.y})
+		}
+
+		test.equal(repeatCount, 1, 'onRepeat fires once at the yoyo turnaround')
+		test.equal(completeCount, 1, 'onComplete fires once after the full forward-and-back cycle')
+		test.ok(!tween.isPlaying(), 'yoyo tween is stopped after its final completion')
+
+		for (const frame of frames) {
+			finiteOk(test, frame.x, `yoyo frame x finite at t=${frame.t}`)
+			finiteOk(test, frame.y, `yoyo frame y finite at t=${frame.t}`)
+		}
+
+		// The turnaround frame (t = duration) sits on the seam start.
+		const turnaround = frames.find(frame => frame.t === duration)
+		test.ok(turnaround !== undefined, 'turnaround frame was sampled')
+		if (turnaround) {
+			closeWithin(test, turnaround.x, 0, 1e-9, 'yoyo turnaround x is the seam')
+			closeWithin(test, turnaround.y, 0, 1e-9, 'yoyo turnaround y is the seam')
+		}
+
+		// The final frame is back at the start after the reversed pass.
+		closeWithin(test, position.x, 0, 1e-8, 'yoyo final x is the seam start')
+		closeWithin(test, position.y, 0, 1e-8, 'yoyo final y is the seam start')
+
+		// Mirror contract: a reverse frame at t = duration + d must coincide
+		// with the forward frame at t = duration - d (the same loop, backwards).
+		const byTime = new Map<number, {x: number; y: number}>()
+		for (const frame of frames) byTime.set(frame.t, {x: frame.x, y: frame.y})
+		let maxMirrorError = 0
+		for (const frame of frames) {
+			if (frame.t > duration && frame.t < duration * 2) {
+				const mirror = byTime.get(duration * 2 - frame.t)
+				if (mirror) {
+					maxMirrorError = Math.max(maxMirrorError, Math.hypot(frame.x - mirror.x, frame.y - mirror.y))
+				}
+			}
+		}
+		test.ok(maxMirrorError < 1e-9, `reverse frames mirror forward frames (max error=${maxMirrorError})`)
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween closed CatmullRom path: end() and restart settle the endpoint with the same seam semantics'(
+		test: Test,
+	): void {
+		const CR = TWEEN.Interpolation.CatmullRom
+		const position = {x: 40, y: 80}
+		let completeCount = 0
+		let completedObject: unknown = null
+
+		const tween = new TWEEN.Tween(position)
+			.to({x: [200, 160, 40], y: [40, 160, 80]}, 1000)
+			.interpolation(CR)
+			.onComplete(object => {
+				completeCount += 1
+				completedObject = object
+			})
+
+		tween.start(0)
+		tween.update(120)
+		tween.end()
+
+		test.equal(completeCount, 1, 'end() reaches the endpoint and fires onComplete')
+		test.ok(completedObject === position, 'end() completion callback receives the animated object')
+		test.ok(!tween.isPlaying(), 'end() leaves the tween stopped')
+		closeWithin(test, position.x, 40, 1e-9, 'end() settles x on the seam start')
+		closeWithin(test, position.y, 80, 1e-9, 'end() settles y on the seam start')
+
+		// Restarting the finished closed tween replays the same boundary: the
+		// first frame is the seam and the next completion returns to it again.
+		tween.start(5000)
+		test.ok(tween.isPlaying(), 'the tween is playing again after restart')
+		tween.update(5000)
+		closeWithin(test, position.x, 40, 1e-9, 'restart first frame is at seam x')
+		closeWithin(test, position.y, 80, 1e-9, 'restart first frame is at seam y')
+		tween.update(6000)
+		test.equal(completeCount, 2, 'the replayed run fires onComplete again')
+		closeWithin(test, position.x, 40, 1e-9, 'replay ends at seam x')
+		closeWithin(test, position.y, 80, 1e-9, 'replay ends at seam y')
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween open CatmullRom path: frame sampling and endpoint keep the legacy result'(test: Test): void {
+		const CR = TWEEN.Interpolation.CatmullRom
+		const position = {x: 0}
+		const openValues = [Math.PI, Math.SQRT2, Math.E]
+		let completeCount = 0
+
+		const tween = new TWEEN.Tween(position)
+			.to({x: openValues}, 1000)
+			.interpolation(CR)
+			.onComplete(() => {
+				completeCount += 1
+			})
+
+		tween.start(0)
+		for (let i = 0; i <= 10; i += 1) {
+			tween.update(i * 100)
+		}
+
+		test.equal(completeCount, 1, 'open-path tween completes once')
+		// The open branch ends at the last explicit control value, which is
+		// deliberately different from the live start (unlike the closed case).
+		test.equal(position.x, Math.E, 'open path ends at the last control point')
+
+		// The updater-driven value at the pinned parameter matches the pure
+		// interpolator regression value.
+		const pinnedPosition = {x: 0}
+		const pinnedTween = new TWEEN.Tween(pinnedPosition).to({x: [Math.PI, Math.SQRT2, Math.E]}, 1000).interpolation(CR)
+		pinnedTween.start(0)
+		pinnedTween.update(Math.LOG10E * 1000)
+		toBeCloseTo(test, pinnedPosition.x, 2.879802635590904, 14)
+
+		test.done()
+	},
+
 	'Test TWEEN.Tween.chain --with one tween'(test: Test): void {
 		TWEEN.removeAll()
 
@@ -1497,7 +1965,10 @@ export const tests = {
 
 		const tween1 = new TWEEN.Tween(object1).to(target1, 1000)
 
-		tween1.start()
+		// Use an explicit start time so end() computes the exact duration
+		// boundary; a real-clock start() can make (now + duration) - now round
+		// to 999.9999999999999 and break the exact float equalities below.
+		tween1.start(0)
 		tween1.end()
 
 		test.equal(object1.x, 50)
@@ -1527,7 +1998,10 @@ export const tests = {
 			test.ok(true)
 		})
 
-		tween1.start()
+		// Explicit start time keeps end()'s boundary update exact; a real-clock
+		// start() can round (now + duration) - now one ULP below duration and
+		// skip the completion callback on the end() call.
+		tween1.start(0)
 		tween1.end()
 
 		test.done()
@@ -2764,6 +3238,38 @@ actual : ${numberA}
 expect : ${numberB}
 diff : ${diff}`,
 	)
+}
+
+// Assert that a numeric value is within an explicit absolute tolerance of the
+// expected value, and that both are finite.
+function closeWithin(test: Test, actual: number, expected: number, tolerance: number, message?: string): void {
+	const diff = Math.abs(actual - expected)
+	test.ok(
+		Number.isFinite(actual) && Number.isFinite(expected) && diff <= tolerance,
+		`${message ?? 'values should be close'}: actual=${actual} expected=${expected} diff=${diff} tolerance=${tolerance}`,
+	)
+}
+
+// Assert that a sampled numeric result is a finite number (no NaN/Infinity).
+function finiteOk(test: Test, value: number, message: string): void {
+	test.ok(Number.isFinite(value), `${message} (value=${value})`)
+}
+
+// Analytic d/dk slope of a closed CatmullRom loop at its seam (k = 0, which
+// is the same point as k = 1). Segment 0 leaves v[0] with neighbours
+// v[m-1] (previous) and v[1] (next); the closing segment arrives at
+// v[m] === v[0] with the same two neighbours, so both one-sided slopes are
+// m * (v[1] - v[m-1]) / 2.
+function closedCatmullRomSeamTangent(v: number[]): number {
+	const m = v.length - 1
+	return (m * (v[1] - v[m - 1])) / 2
+}
+
+// Estimate the seam tangent with a central difference that crosses the seam
+// (the -h sample uses the closed branch's periodic extension).
+function numericalClosedSeamTangent(v: number[], h = 1e-5): number {
+	const CR = TWEEN.Interpolation.CatmullRom
+	return (CR(v, h) - CR(v, -h)) / (2 * h)
 }
 
 // TODO test that starting and stopping a tween multiple times doesn't cause

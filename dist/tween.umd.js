@@ -332,24 +332,37 @@
         },
         CatmullRom: function (v, k) {
             var m = v.length - 1;
-            var f = m * k;
-            var i = Math.floor(f);
             var fn = Interpolation.Utils.CatmullRom;
             if (v[0] === v[m]) {
-                if (k < 0) {
-                    i = Math.floor((f = m * (1 + k)));
+                // Closed trajectory: the first control point is repeated as the
+                // last one (v[0] === v[m]), so the spline is periodic and one full
+                // loop spans k ∈ [0, 1]. The nominal range keeps its original
+                // sampling exactly; parameters outside it (out-of-range values
+                // produced by overshooting easings, skipped frames, reverse
+                // extensions or k < 0 / k > 1) are wrapped back into the period so
+                // cross-frame sampling never indexes past the control array and
+                // yields NaN at the seam.
+                if (m === 0) {
+                    // A single (degenerate) control point is a constant trajectory.
+                    return v[0];
                 }
-                return fn(v[(i - 1 + m) % m], v[i], v[(i + 1) % m], v[(i + 2) % m], f - i);
+                var periodicK = k;
+                if (k < 0 || k > 1) {
+                    periodicK = ((k % 1) + 1) % 1;
+                }
+                var f_1 = m * periodicK;
+                var i_1 = Math.floor(f_1);
+                return fn(v[(i_1 - 1 + m) % m], v[i_1], v[(i_1 + 1) % m], v[(i_1 + 2) % m], f_1 - i_1);
             }
-            else {
-                if (k < 0) {
-                    return v[0] - (fn(v[0], v[0], v[1], v[1], -f) - v[0]);
-                }
-                if (k > 1) {
-                    return v[m] - (fn(v[m], v[m], v[m - 1], v[m - 1], f - m) - v[m]);
-                }
-                return fn(v[i ? i - 1 : 0], v[i], v[m < i + 1 ? m : i + 1], v[m < i + 2 ? m : i + 2], f - i);
+            var f = m * k;
+            var i = Math.floor(f);
+            if (k < 0) {
+                return v[0] - (fn(v[0], v[0], v[1], v[1], -f) - v[0]);
             }
+            if (k > 1) {
+                return v[m] - (fn(v[m], v[m], v[m - 1], v[m - 1], f - m) - v[m]);
+            }
+            return fn(v[i ? i - 1 : 0], v[i], v[m < i + 1 ? m : i + 1], v[m < i + 2 ? m : i + 2], f - i);
         },
         Utils: {
             Linear: function (p0, p1, t) {

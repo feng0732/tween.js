@@ -85,6 +85,7 @@ declare class Tween<T extends UnknownProps = any> {
     private _propertiesAreSetUp;
     private _object;
     private _group?;
+    private _channels;
     /**
      * @param object - The object whose properties this Tween will animate.
      * @param group - The object whose properties this Tween will animate.
@@ -102,6 +103,29 @@ declare class Tween<T extends UnknownProps = any> {
     isPaused(): boolean;
     getDuration(): number;
     to(target: UnknownProps, duration?: number): this;
+    /**
+     * Selects which property channels the tween is allowed to animate. Only
+     * the selected channels (nested paths through objects and array indices)
+     * are interpolated; every other property of the target object keeps its
+     * original value, both when the tween is set up and on every update.
+     *
+     * Paths can be given as dot-separated strings (`'position.x'`,
+     * `'vertices.0.y'`) or as arrays of keys (`['position', 'x']`,
+     * `['vertices', 0, 'y']`). Selecting a parent path (e.g. `'position'`)
+     * selects its whole subtree.
+     *
+     * Calling `channels()` with no arguments clears the selection and restores
+     * the default behavior of animating every property given to `to()`.
+     */
+    channels(...paths: Array<ChannelPath>): this;
+    /**
+     * Tells how a property path relates to the selected channels:
+     * - 'animate': the path is selected (or inside a selected subtree).
+     * - 'descend': the path itself is not selected, but a selected channel
+     *   lives deeper inside it, so nested values must still be visited.
+     * - 'skip': the path is not selected at all.
+     */
+    private _channelMode;
     duration(duration?: number): this;
     dynamic(dynamic?: boolean): this;
     start(time?: number, overrideStartingValues?: boolean): this;
@@ -155,6 +179,12 @@ declare class Tween<T extends UnknownProps = any> {
     private _swapEndStartRepeatValues;
 }
 type UnknownProps = Record<string, any>;
+/**
+ * A path selecting a (possibly nested) property channel of the tweened
+ * object, either as a dot-separated string (`'position.x'`, `'vertices.0.y'`)
+ * or as an array of keys (`['position', 'x']`, `['vertices', 0, 'y']`).
+ */
+type ChannelPath = string | number | Array<string | number>;
 
 /**
  * Controlling groups of tweens

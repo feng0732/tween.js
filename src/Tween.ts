@@ -52,6 +52,7 @@ export class Tween<T extends UnknownProps = any> {
 	private _propertiesAreSetUp = false
 	private _object: T
 	private _group?: Group
+	private _channels: Array<Array<string>> | null = null
 
 	/**
 	 * @param object - The object whose properties this Tween will animate.
@@ -104,6 +105,85 @@ export class Tween<T extends UnknownProps = any> {
 		this._duration = duration < 0 ? 0 : duration
 
 		return this
+	}
+
+	/**
+	 * Selects which property channels the tween is allowed to animate. Only
+	 * the selected channels (nested paths through objects and array indices)
+	 * are interpolated; every other property of the target object keeps its
+	 * original value, both when the tween is set up and on every update.
+	 *
+	 * Paths can be given as dot-separated strings (`'position.x'`,
+	 * `'vertices.0.y'`) or as arrays of keys (`['position', 'x']`,
+	 * `['vertices', 0, 'y']`). Selecting a parent path (e.g. `'position'`)
+	 * selects its whole subtree.
+	 *
+	 * Calling `channels()` with no arguments clears the selection and restores
+	 * the default behavior of animating every property given to `to()`.
+	 */
+	channels(...paths: Array<ChannelPath>): this {
+		if (this._isPlaying)
+			throw new Error('Can not call Tween.channels() while Tween is already started or paused. Stop the Tween first.')
+
+		if (paths.length === 0) {
+			this._channels = null
+			this._propertiesAreSetUp = false
+			return this
+		}
+
+		const channels: Array<Array<string>> = []
+
+		for (const path of paths) {
+			const segments = (Array.isArray(path) ? path : typeof path === 'number' ? [path] : path.split('.'))
+				.map(segment => String(segment).trim())
+				.filter(segment => segment.length > 0)
+
+			if (segments.length > 0) channels.push(segments)
+		}
+
+		this._channels = channels.length > 0 ? channels : null
+		this._propertiesAreSetUp = false
+
+		return this
+	}
+
+	/**
+	 * Tells how a property path relates to the selected channels:
+	 * - 'animate': the path is selected (or inside a selected subtree).
+	 * - 'descend': the path itself is not selected, but a selected channel
+	 *   lives deeper inside it, so nested values must still be visited.
+	 * - 'skip': the path is not selected at all.
+	 */
+	private _channelMode(path: Array<string>): 'animate' | 'descend' | 'skip' {
+		const channels = this._channels
+
+		if (!channels || channels.length === 0) return 'animate'
+
+		let descend = false
+
+		for (let i = 0; i < channels.length; i++) {
+			const channel = channels[i]
+			const shared = Math.min(channel.length, path.length)
+			let matches = true
+
+			for (let j = 0; j < shared; j++) {
+				if (channel[j] !== path[j]) {
+					matches = false
+					break
+				}
+			}
+
+			if (!matches) continue
+
+			// The selected channel is the path itself or one of its ancestors:
+			// the whole subtree at this path is animated.
+			if (channel.length <= path.length) return 'animate'
+
+			// The selected channel lives deeper inside this path.
+			descend = true
+		}
+
+		return descend ? 'descend' : 'skip'
 	}
 
 	duration(duration = 1000): this {
@@ -179,8 +259,22 @@ export class Tween<T extends UnknownProps = any> {
 		_valuesEnd: UnknownProps,
 		_valuesStartRepeat: UnknownProps,
 		overrideStartingValues: boolean,
+		_path: Array<string> = [],
 	): void {
 		for (const property in _valuesEnd) {
+			// When channels are selected, properties outside the selection must
+			// keep their original values, so don't even record start values for
+			// them.
+			let mode: 'animate' | 'descend' | 'skip' = 'animate'
+			let childPath: Array<string> | null = null
+
+			if (this._channels) {
+				childPath = _path.concat(property)
+				mode = this._channelMode(childPath)
+
+				if (mode === 'skip') continue
+			}
+
 			const startValue = _object[property] as number | Record<string, unknown>
 			const startValueIsArray = Array.isArray(startValue)
 			const propType = startValueIsArray ? 'array' : typeof startValue
@@ -192,8 +286,19 @@ export class Tween<T extends UnknownProps = any> {
 				continue
 			}
 
+			// Never write to read-only properties (non-writable data properties
+			// or accessors without a setter).
+			const descriptor = Object.getOwnPropertyDescriptor(_object, property)
+			if (descriptor && ('writable' in descriptor ? !descriptor.writable : !descriptor.set)) {
+				continue
+			}
+
 			// Check if an Array was provided as property value
 			if (isInterpolationList) {
+				// Interpolation lists are animated as a whole; a channel that
+				// points deeper than the list itself has nothing to animate.
+				if (mode === 'descend') continue
+
 				const endValues = _valuesEnd[property] as Array<number | string>
 
 				if (endValues.length === 0) {
@@ -247,8 +352,13 @@ export class Tween<T extends UnknownProps = any> {
 					endValues,
 					_valuesStartRepeat[property],
 					overrideStartingValues,
+					childPath ?? _path,
 				)
 			} else {
+				// A channel that points deeper than a leaf value has nothing to
+				// animate.
+				if (mode === 'descend') continue
+
 				// Save the starting value, but only once unless override is requested.
 				if (typeof _valuesStart[property] === 'undefined' || overrideStartingValues) {
 					_valuesStart[property] = startValue
@@ -561,11 +671,24 @@ export class Tween<T extends UnknownProps = any> {
 		_valuesStart: UnknownProps,
 		_valuesEnd: UnknownProps,
 		value: number,
+		_path: Array<string> = [],
 	): void {
 		for (const property in _valuesEnd) {
 			// Don't update properties that do not exist in the source object
 			if (_valuesStart[property] === undefined) {
 				continue
+			}
+
+			// Properties outside the selected channels keep their original
+			// values on every frame.
+			let mode: 'animate' | 'descend' | 'skip' = 'animate'
+			let childPath: Array<string> | null = null
+
+			if (this._channels) {
+				childPath = _path.concat(property)
+				mode = this._channelMode(childPath)
+
+				if (mode === 'skip') continue
 			}
 
 			const start = _valuesStart[property] || 0
@@ -575,12 +698,15 @@ export class Tween<T extends UnknownProps = any> {
 			const isInterpolationList = !startIsArray && endIsArray
 
 			if (isInterpolationList) {
+				if (mode === 'descend') continue
 				_object[property] = this._interpolationFunction(end as Array<number>, value)
 			} else if (typeof end === 'object' && end) {
 				// eslint-disable-next-line
 				// @ts-ignore FIXME?
-				this._updateProperties(_object[property], start, end, value)
+				this._updateProperties(_object[property], start, end, value, childPath ?? _path)
 			} else {
+				if (mode === 'descend') continue
+
 				// Parses relative end values with start as base (e.g.: +10, -3)
 				end = this._handleRelativeValue(start as number, end as number | string)
 
@@ -621,5 +747,12 @@ export class Tween<T extends UnknownProps = any> {
 }
 
 export type UnknownProps = Record<string, any>
+
+/**
+ * A path selecting a (possibly nested) property channel of the tweened
+ * object, either as a dot-separated string (`'position.x'`, `'vertices.0.y'`)
+ * or as an array of keys (`['position', 'x']`, `['vertices', 0, 'y']`).
+ */
+export type ChannelPath = string | number | Array<string | number>
 
 export default Tween

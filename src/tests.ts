@@ -503,6 +503,151 @@ export const tests = {
 		test.done()
 	},
 
+	'only selected nested channels are animated'(test: Test): void {
+		const obj = {position: {x: 0, y: 0}, rotation: 0},
+			t = new TWEEN.Tween(obj)
+
+		t.to({position: {x: 100, y: 200}, rotation: 360}, 1000)
+		t.channels('position.x')
+		t.start(0)
+
+		// Unselected channels keep their original values from the very first
+		// frame (initialization) onwards.
+		t.update(0)
+		test.equal(obj.position.x, 0)
+		test.equal(obj.position.y, 0)
+		test.equal(obj.rotation, 0)
+
+		t.update(500)
+		test.equal(obj.position.x, 50)
+		test.equal(obj.position.y, 0)
+		test.equal(obj.rotation, 0)
+
+		t.update(1000)
+		test.equal(obj.position.x, 100)
+		test.equal(obj.position.y, 0)
+		test.equal(obj.rotation, 0)
+
+		test.done()
+	},
+
+	'channel selection supports array indices'(test: Test): void {
+		const obj = {a: [0, 0, 0]},
+			t = new TWEEN.Tween(obj)
+
+		t.to({a: [1000, 2000, 3000]}, 1000)
+		t.channels('a.0', ['a', 2])
+		t.start(0)
+
+		t.update(500)
+		test.equal(obj.a[0], 500)
+		test.equal(obj.a[1], 0, 'unselected array index keeps its value')
+		test.equal(obj.a[2], 1500)
+
+		t.update(1000)
+		test.equal(obj.a[0], 1000)
+		test.equal(obj.a[1], 0)
+		test.equal(obj.a[2], 3000)
+
+		test.done()
+	},
+
+	'selecting a parent channel animates its whole subtree'(test: Test): void {
+		const obj = {position: {x: 0, y: 0}, rotation: 0},
+			t = new TWEEN.Tween(obj)
+
+		t.to({position: {x: 100, y: 200}, rotation: 360}, 1000)
+		t.channels('position')
+		t.start(0)
+
+		t.update(1000)
+		test.equal(obj.position.x, 100)
+		test.equal(obj.position.y, 200)
+		test.equal(obj.rotation, 0, 'channels outside the selection are untouched')
+
+		test.done()
+	},
+
+	'channel selection does not create missing values or modify read-only fields'(test: Test): void {
+		const obj = {position: {x: 0}, id: 7}
+
+		Object.defineProperty(obj, 'id', {value: 7, writable: false, configurable: true})
+
+		const t = new TWEEN.Tween(obj)
+
+		// 'position.z' is missing from the object, 'id' is read-only. Neither
+		// may be created or modified, even though both are selected.
+		t.to({position: {x: 100, z: 50}, id: 999}, 1000)
+		t.channels('position.x', 'position.z', 'id')
+		t.start(0)
+
+		t.update(1000)
+		test.equal(obj.position.x, 100)
+		test.equal('z' in obj.position, false, 'missing channel is not created')
+		test.equal(obj.id, 7, 'read-only field is not modified')
+
+		test.done()
+	},
+
+	'unselected channels are not modified even when read-only'(test: Test): void {
+		const obj = {x: 0, id: 7}
+
+		Object.defineProperty(obj, 'id', {value: 7, writable: false, configurable: true})
+
+		const t = new TWEEN.Tween(obj)
+
+		t.to({x: 100, id: 999}, 1000)
+		t.channels('x')
+		t.start(0)
+
+		t.update(1000)
+		test.equal(obj.x, 100)
+		test.equal(obj.id, 7)
+
+		test.done()
+	},
+
+	'clearing the channel selection restores full animation'(test: Test): void {
+		const obj = {x: 0, y: 0},
+			t = new TWEEN.Tween(obj)
+
+		t.to({x: 100, y: 200}, 1000)
+		t.channels('x')
+		t.channels() // no arguments: clear the selection
+		t.start(0)
+
+		t.update(1000)
+		test.equal(obj.x, 100)
+		test.equal(obj.y, 200)
+
+		test.done()
+	},
+
+	'selected channels support relative values and repeats'(test: Test): void {
+		const obj = {nested: {x: 0, y: 5}},
+			t = new TWEEN.Tween(obj)
+
+		t.to({nested: {x: '+100', y: 50}}, 500)
+		t.channels('nested.x')
+		t.repeat(1)
+		t.start(0)
+
+		t.update(250)
+		test.equal(obj.nested.x, 50)
+		test.equal(obj.nested.y, 5)
+		t.update(500)
+		test.equal(obj.nested.x, 100)
+		test.equal(obj.nested.y, 5)
+		t.update(750)
+		test.equal(obj.nested.x, 50)
+		test.equal(obj.nested.y, 5)
+		t.update(1000)
+		test.equal(obj.nested.x, 100)
+		test.equal(obj.nested.y, 5)
+
+		test.done()
+	},
+
 	'Test TWEEN.Tween.start()'(test: Test): void {
 		TWEEN.removeAll()
 

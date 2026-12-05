@@ -425,6 +425,7 @@ var Tween = /** @class */ (function () {
         this._id = Sequence.nextId();
         this._isChainStopped = false;
         this._propertiesAreSetUp = false;
+        this._channels = null;
         this._goToEnd = false;
         this._object = object;
         if (typeof group === 'object') {
@@ -457,6 +458,78 @@ var Tween = /** @class */ (function () {
         this._propertiesAreSetUp = false;
         this._duration = duration < 0 ? 0 : duration;
         return this;
+    };
+    /**
+     * Selects which property channels the tween is allowed to animate. Only
+     * the selected channels (nested paths through objects and array indices)
+     * are interpolated; every other property of the target object keeps its
+     * original value, both when the tween is set up and on every update.
+     *
+     * Paths can be given as dot-separated strings (`'position.x'`,
+     * `'vertices.0.y'`) or as arrays of keys (`['position', 'x']`,
+     * `['vertices', 0, 'y']`). Selecting a parent path (e.g. `'position'`)
+     * selects its whole subtree.
+     *
+     * Calling `channels()` with no arguments clears the selection and restores
+     * the default behavior of animating every property given to `to()`.
+     */
+    Tween.prototype.channels = function () {
+        var paths = [];
+        for (var _i = 0; _i < arguments.length; _i++) {
+            paths[_i] = arguments[_i];
+        }
+        if (this._isPlaying)
+            throw new Error('Can not call Tween.channels() while Tween is already started or paused. Stop the Tween first.');
+        if (paths.length === 0) {
+            this._channels = null;
+            this._propertiesAreSetUp = false;
+            return this;
+        }
+        var channels = [];
+        for (var _a = 0, paths_1 = paths; _a < paths_1.length; _a++) {
+            var path = paths_1[_a];
+            var segments = (Array.isArray(path) ? path : typeof path === 'number' ? [path] : path.split('.'))
+                .map(function (segment) { return String(segment).trim(); })
+                .filter(function (segment) { return segment.length > 0; });
+            if (segments.length > 0)
+                channels.push(segments);
+        }
+        this._channels = channels.length > 0 ? channels : null;
+        this._propertiesAreSetUp = false;
+        return this;
+    };
+    /**
+     * Tells how a property path relates to the selected channels:
+     * - 'animate': the path is selected (or inside a selected subtree).
+     * - 'descend': the path itself is not selected, but a selected channel
+     *   lives deeper inside it, so nested values must still be visited.
+     * - 'skip': the path is not selected at all.
+     */
+    Tween.prototype._channelMode = function (path) {
+        var channels = this._channels;
+        if (!channels || channels.length === 0)
+            return 'animate';
+        var descend = false;
+        for (var i = 0; i < channels.length; i++) {
+            var channel = channels[i];
+            var shared = Math.min(channel.length, path.length);
+            var matches = true;
+            for (var j = 0; j < shared; j++) {
+                if (channel[j] !== path[j]) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (!matches)
+                continue;
+            // The selected channel is the path itself or one of its ancestors:
+            // the whole subtree at this path is animated.
+            if (channel.length <= path.length)
+                return 'animate';
+            // The selected channel lives deeper inside this path.
+            descend = true;
+        }
+        return descend ? 'descend' : 'skip';
     };
     Tween.prototype.duration = function (duration) {
         if (duration === void 0) { duration = 1000; }
@@ -507,8 +580,20 @@ var Tween = /** @class */ (function () {
     Tween.prototype.startFromCurrentValues = function (time) {
         return this.start(time, true);
     };
-    Tween.prototype._setupProperties = function (_object, _valuesStart, _valuesEnd, _valuesStartRepeat, overrideStartingValues) {
+    Tween.prototype._setupProperties = function (_object, _valuesStart, _valuesEnd, _valuesStartRepeat, overrideStartingValues, _path) {
+        if (_path === void 0) { _path = []; }
         for (var property in _valuesEnd) {
+            // When channels are selected, properties outside the selection must
+            // keep their original values, so don't even record start values for
+            // them.
+            var mode = 'animate';
+            var childPath = null;
+            if (this._channels) {
+                childPath = _path.concat(property);
+                mode = this._channelMode(childPath);
+                if (mode === 'skip')
+                    continue;
+            }
             var startValue = _object[property];
             var startValueIsArray = Array.isArray(startValue);
             var propType = startValueIsArray ? 'array' : typeof startValue;
@@ -518,8 +603,18 @@ var Tween = /** @class */ (function () {
             if (propType === 'undefined' || propType === 'function') {
                 continue;
             }
+            // Never write to read-only properties (non-writable data properties
+            // or accessors without a setter).
+            var descriptor = Object.getOwnPropertyDescriptor(_object, property);
+            if (descriptor && ('writable' in descriptor ? !descriptor.writable : !descriptor.set)) {
+                continue;
+            }
             // Check if an Array was provided as property value
             if (isInterpolationList) {
+                // Interpolation lists are animated as a whole; a channel that
+                // points deeper than the list itself has nothing to animate.
+                if (mode === 'descend')
+                    continue;
                 var endValues = _valuesEnd[property];
                 if (endValues.length === 0) {
                     continue;
@@ -559,9 +654,13 @@ var Tween = /** @class */ (function () {
                         tmp[prop] = endValues[prop];
                     _valuesEnd[property] = endValues = tmp;
                 }
-                this._setupProperties(nestedObject, _valuesStart[property], endValues, _valuesStartRepeat[property], overrideStartingValues);
+                this._setupProperties(nestedObject, _valuesStart[property], endValues, _valuesStartRepeat[property], overrideStartingValues, childPath !== null && childPath !== void 0 ? childPath : _path);
             }
             else {
+                // A channel that points deeper than a leaf value has nothing to
+                // animate.
+                if (mode === 'descend')
+                    continue;
                 // Save the starting value, but only once unless override is requested.
                 if (typeof _valuesStart[property] === 'undefined' || overrideStartingValues) {
                     _valuesStart[property] = startValue;
@@ -815,11 +914,22 @@ var Tween = /** @class */ (function () {
         }
         return true;
     };
-    Tween.prototype._updateProperties = function (_object, _valuesStart, _valuesEnd, value) {
+    Tween.prototype._updateProperties = function (_object, _valuesStart, _valuesEnd, value, _path) {
+        if (_path === void 0) { _path = []; }
         for (var property in _valuesEnd) {
             // Don't update properties that do not exist in the source object
             if (_valuesStart[property] === undefined) {
                 continue;
+            }
+            // Properties outside the selected channels keep their original
+            // values on every frame.
+            var mode = 'animate';
+            var childPath = null;
+            if (this._channels) {
+                childPath = _path.concat(property);
+                mode = this._channelMode(childPath);
+                if (mode === 'skip')
+                    continue;
             }
             var start = _valuesStart[property] || 0;
             var end = _valuesEnd[property];
@@ -827,14 +937,18 @@ var Tween = /** @class */ (function () {
             var endIsArray = Array.isArray(end);
             var isInterpolationList = !startIsArray && endIsArray;
             if (isInterpolationList) {
+                if (mode === 'descend')
+                    continue;
                 _object[property] = this._interpolationFunction(end, value);
             }
             else if (typeof end === 'object' && end) {
                 // eslint-disable-next-line
                 // @ts-ignore FIXME?
-                this._updateProperties(_object[property], start, end, value);
+                this._updateProperties(_object[property], start, end, value, childPath !== null && childPath !== void 0 ? childPath : _path);
             }
             else {
+                if (mode === 'descend')
+                    continue;
                 // Parses relative end values with start as base (e.g.: +10, -3)
                 end = this._handleRelativeValue(start, end);
                 // Protect against non numeric properties.

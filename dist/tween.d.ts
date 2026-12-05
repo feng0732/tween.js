@@ -164,7 +164,21 @@ type UnknownProps = Record<string, any>;
  */
 declare class Group {
     private _tweens;
-    private _tweensAddedDuringUpdate;
+    /**
+     * The ordered list of tween ids being sampled by the update pass that is
+     * currently running. It starts as the snapshot of the group members at the
+     * beginning of the frame and grows whenever `add()` is called from an
+     * update callback, so tweens added during the frame are sampled in the
+     * same frame. `null` when no update is in progress.
+     */
+    private _updateQueue;
+    /**
+     * Ids that are already part of the current frame's work list (either the
+     * initial snapshot or appended via `add()`). Used to guarantee that every
+     * tween is sampled at most once per frame, even if it is added (or
+     * re-added) several times while the update is running.
+     */
+    private _updateSeen;
     constructor(...tweens: Tween[]);
     getAll(): Array<Tween>;
     removeAll(): void;

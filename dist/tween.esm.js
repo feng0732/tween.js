@@ -228,7 +228,21 @@ var Group = /** @class */ (function () {
             tweens[_i] = arguments[_i];
         }
         this._tweens = {};
-        this._tweensAddedDuringUpdate = {};
+        /**
+         * The ordered list of tween ids being sampled by the update pass that is
+         * currently running. It starts as the snapshot of the group members at the
+         * beginning of the frame and grows whenever `add()` is called from an
+         * update callback, so tweens added during the frame are sampled in the
+         * same frame. `null` when no update is in progress.
+         */
+        this._updateQueue = null;
+        /**
+         * Ids that are already part of the current frame's work list (either the
+         * initial snapshot or appended via `add()`). Used to guarantee that every
+         * tween is sampled at most once per frame, even if it is added (or
+         * re-added) several times while the update is running.
+         */
+        this._updateSeen = null;
         this.add.apply(this, tweens);
     }
     Group.prototype.getAll = function () {
@@ -251,8 +265,18 @@ var Group = /** @class */ (function () {
             (_a = tween._group) === null || _a === void 0 ? void 0 : _a.remove(tween);
             // @ts-expect-error library internal access
             tween._group = this;
-            this._tweens[tween.getId()] = tween;
-            this._tweensAddedDuringUpdate[tween.getId()] = tween;
+            var tweenId = String(tween.getId());
+            this._tweens[tweenId] = tween;
+            // If the tween is added while `update()` is iterating the group,
+            // append it to the current frame's work list so it is sampled in
+            // this frame. The seen guard makes re-adding a tween that is already
+            // queued or has already been sampled a no-op, preventing duplicate
+            // samples (and an endless update loop) when a callback re-adds a
+            // member.
+            if (this._updateQueue !== null && this._updateSeen !== null && !this._updateSeen[tweenId]) {
+                this._updateSeen[tweenId] = true;
+                this._updateQueue.push(tweenId);
+            }
         }
     };
     Group.prototype.remove = function () {
@@ -264,8 +288,7 @@ var Group = /** @class */ (function () {
             var tween = tweens_2[_a];
             // @ts-expect-error library internal access
             tween._group = undefined;
-            delete this._tweens[tween.getId()];
-            delete this._tweensAddedDuringUpdate[tween.getId()];
+            delete this._tweens[String(tween.getId())];
         }
     };
     /** Return true if all tweens in the group are not paused or playing. */
@@ -275,23 +298,46 @@ var Group = /** @class */ (function () {
     Group.prototype.update = function (time, preserve) {
         if (time === void 0) { time = now(); }
         if (preserve === void 0) { preserve = true; }
+        var autoStart = !preserve;
+        // Take a snapshot of the members present at the start of the frame.
+        // This array doubles as the frame's work list: `add()` appends new ids
+        // to it while the loop below is running, and the loop reads its length
+        // on every iteration, so members added from a callback are sampled in
+        // the same frame in a deterministic order (frame-start members first,
+        // in key order, then newly added members in the order they were added).
         var tweenIds = Object.keys(this._tweens);
         if (tweenIds.length === 0)
             return;
-        // Tweens are updated in "batches". If you add a new tween during an
-        // update, then the new tween will be updated in the next batch.
-        // If you remove a tween during an update, it may or may not be updated.
-        // However, if the removed tween was added during the current batch,
-        // then it will not be updated.
-        while (tweenIds.length > 0) {
-            this._tweensAddedDuringUpdate = {};
+        // Every id in the initial snapshot is marked as seen up front: it has a
+        // fixed slot in the work list and must be updated exactly once.
+        var seen = {};
+        for (var _i = 0, tweenIds_1 = tweenIds; _i < tweenIds_1.length; _i++) {
+            var tweenId = tweenIds_1[_i];
+            seen[tweenId] = true;
+        }
+        this._updateQueue = tweenIds;
+        this._updateSeen = seen;
+        try {
             for (var i = 0; i < tweenIds.length; i++) {
-                var tween = this._tweens[tweenIds[i]];
-                var autoStart = !preserve;
-                if (tween && tween.update(time, autoStart) === false && !preserve)
+                var tweenId = tweenIds[i];
+                // Resolve the tween live instead of holding the snapshot
+                // reference: an earlier callback in this same frame may have
+                // removed this tween (or cleared the whole group). In that case
+                // the id is no longer a member and must be skipped, so removed
+                // tweens are neither sampled again nor resurrected at the end
+                // of the frame.
+                var tween = this._tweens[tweenId];
+                if (tween === undefined)
+                    continue;
+                if (tween.update(time, autoStart) === false && !preserve)
                     this.remove(tween);
             }
-            tweenIds = Object.keys(this._tweensAddedDuringUpdate);
+        }
+        finally {
+            // Always release the frame state, even if a callback threw, so a
+            // later update starts from a clean slate.
+            this._updateQueue = null;
+            this._updateSeen = null;
         }
     };
     return Group;

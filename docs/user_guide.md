@@ -320,6 +320,53 @@ Remove all tween from a group.
 Update all tweens in a group, with an optional time value. If time value is not
 supplied, it default to the current time.
 
+#### Adding and removing tweens while an update is running
+
+An update callback (for example `onUpdate` or `onComplete`) may add new tweens
+to the same group or remove other tweens. `group.update()` handles these
+changes with deterministic per-frame semantics:
+
+- The frame starts with a snapshot of the current members, iterated in a
+  stable order (ascending tween id, which matches construction/addition order
+  in normal usage).
+- A tween added from a callback is appended to the current frame's work list
+  and is sampled once in the same frame, after the members that were present
+  at the start of the frame (and after tweens added earlier in the same pass).
+- Every tween is sampled at most once per `update()` call. Adding or
+  re-adding a tween that is already queued or has already been sampled does
+  not sample it again, and a callback that re-adds the tween currently being
+  updated cannot make the update loop repeat or never finish.
+- A tween removed before its turn is skipped (the group resolves members live
+  while iterating), and `group.removeAll()` clears the work set for the rest
+  of the frame. Removed tweens are not updated again at the end of the frame
+  and do not come back into the group.
+- These rules apply identically with the default `preserve = true` and with
+  the deprecated `preserve = false` argument; only the latter additionally
+  auto-removes tweens whose update has finished.
+
+```js
+const group = new Group()
+
+const tweenA = new Tween(objA)
+	.to({x: 10}, 1000)
+	.onUpdate(() => {
+		// Adding a tween here: tweenB is updated once later in this same
+		// group.update() call. Start it explicitly so it is playing.
+		group.add(tweenB)
+		tweenB.start()
+	})
+	.start(0)
+
+const tweenB = new Tween(objB).to({x: 10}, 1000)
+
+group.add(tweenA)
+
+function animate(time) {
+	requestAnimationFrame(animate)
+	group.update(time)
+}
+```
+
 ## Changing the easing function (AKA make it bouncy)
 
 Tween.js will perform the interpolation between values (i.e. the easing) in a linear manner, so the change will be directly proportional to the elapsed time. This is predictable but also quite uninteresting visually wise. Worry not--this behaviour can be easily changed using the `easing` method. For example:

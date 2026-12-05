@@ -2742,6 +2742,269 @@ export const tests = {
 
 		test.done()
 	},
+
+	// Group member changes while an update is running (adding/removing tweens
+	// from inside an update callback) must have predictable per-frame
+	// sampling counts and order. Every tween is sampled at most once per
+	// update; additions are sampled in the same frame in a stable order and
+	// removals take effect immediately without resurrecting removed tweens.
+
+	'Group.update() updates a tween added during the update exactly once in the same frame'(test: Test): void {
+		const group = new TWEEN.Group()
+		const events: Array<string> = []
+
+		const added = new TWEEN.Tween({x: 0})
+			.to({x: 1}, 1000)
+			.onUpdate(() => {
+				events.push('added')
+			})
+			.start(0)
+
+		const first = new TWEEN.Tween({x: 0})
+			.to({x: 1}, 1000)
+			.onUpdate(() => {
+				events.push('first')
+				group.add(added)
+			})
+			.start(0)
+
+		group.add(first)
+
+		group.update(500)
+
+		test.deepEqual(events, ['first', 'added'])
+		test.equal(group.getAll().length, 2)
+		test.done()
+	},
+
+	'Group.update() skips a tween removed before its turn'(test: Test): void {
+		const group = new TWEEN.Group()
+		const events: Array<string> = []
+
+		// The remover is constructed first so it has the lower id and is
+		// iterated before the tween it removes.
+		const remover = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+		const removee = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+
+		remover.onUpdate(() => {
+			events.push('remover')
+			group.remove(removee)
+		})
+		removee.onUpdate(() => {
+			events.push('removee')
+		})
+
+		remover.start(0)
+		removee.start(0)
+		group.add(remover, removee)
+
+		group.update(500)
+
+		test.deepEqual(events, ['remover'])
+		test.equal(group.getAll().length, 1)
+		test.equal(group.getAll()[0], remover)
+		test.done()
+	},
+
+	'Group.update() samples a re-added pending member exactly once'(test: Test): void {
+		const group = new TWEEN.Group()
+		const events: Array<string> = []
+
+		// `first` is constructed first and re-adds the still-pending `second`.
+		const first = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+		const second = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+
+		first.onUpdate(() => {
+			events.push('first')
+			group.add(second)
+		})
+		second.onUpdate(() => {
+			events.push('second')
+		})
+
+		first.start(0)
+		second.start(0)
+		group.add(first, second)
+
+		group.update(500)
+
+		test.deepEqual(events, ['first', 'second'])
+		test.done()
+	},
+
+	'Group.update() does not sample an already processed member again when re-added'(test: Test): void {
+		const group = new TWEEN.Group()
+		const events: Array<string> = []
+
+		// `processed` has the lower id and is sampled before `mutator`, which
+		// re-adds it from its update callback.
+		const processed = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+		const mutator = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+
+		processed.onUpdate(() => {
+			events.push('processed')
+		})
+		mutator.onUpdate(() => {
+			events.push('mutator')
+			group.add(processed)
+		})
+
+		processed.start(0)
+		mutator.start(0)
+		group.add(processed, mutator)
+
+		group.update(500)
+
+		test.deepEqual(events, ['processed', 'mutator'])
+		test.equal(group.getAll().length, 2)
+		test.done()
+	},
+
+	'Group.update() stays convergent and samples once when a callback re-adds the running tween'(test: Test): void {
+		const group = new TWEEN.Group()
+		let samples = 0
+
+		const tween = new TWEEN.Tween({x: 0})
+			.to({x: 1}, 1000)
+			.onUpdate(() => {
+				samples += 1
+				group.add(tween)
+			})
+			.start(0)
+
+		group.add(tween)
+
+		group.update(500)
+
+		test.equal(samples, 1)
+		test.equal(group.getAll().length, 1)
+		test.done()
+	},
+
+	'Group.update() does not resurrect members cleared with removeAll() during the frame'(test: Test): void {
+		const group = new TWEEN.Group()
+		const events: Array<string> = []
+
+		// `clearer` has the lower id and clears the group before `late` is
+		// reached by the iteration.
+		const clearer = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+		const late = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+
+		clearer.onUpdate(() => {
+			events.push('clearer')
+			group.removeAll()
+		})
+		late.onUpdate(() => {
+			events.push('late')
+		})
+
+		clearer.start(0)
+		late.start(0)
+		group.add(clearer, late)
+
+		group.update(500)
+
+		test.deepEqual(events, ['clearer'])
+		test.equal(group.getAll().length, 0)
+		test.done()
+	},
+
+	'Group.update() never samples a tween added and removed within the same callback'(test: Test): void {
+		const group = new TWEEN.Group()
+		const events: Array<string> = []
+
+		const parent = new TWEEN.Tween({x: 0})
+			.to({x: 1}, 1000)
+			.onUpdate(() => {
+				events.push('parent')
+
+				const child = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+				child.onUpdate(() => {
+					events.push('child')
+				})
+
+				group.add(child)
+				child.start(0)
+				group.remove(child)
+			})
+			.start(0)
+
+		group.add(parent)
+
+		group.update(500)
+
+		test.deepEqual(events, ['parent'])
+		test.equal(group.getAll().length, 1)
+		test.equal(group.getAll()[0], parent)
+		test.done()
+	},
+
+	'Group.update() keeps a stable order for cascading additions during update'(test: Test): void {
+		const group = new TWEEN.Group()
+		const order: Array<string> = []
+
+		// Constructed in traversal order so ascending tween ids match the
+		// expected order: frame-start members `a`, `b`, then frame-added
+		// `n1`, `n2` (each added from the previous member's callback).
+		const a = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+		const b = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+		const n1 = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+		const n2 = new TWEEN.Tween({x: 0}).to({x: 1}, 1000)
+
+		a.onUpdate(() => {
+			order.push('a')
+			group.add(n1)
+			n1.start(0)
+		})
+		b.onUpdate(() => {
+			order.push('b')
+		})
+		n1.onUpdate(() => {
+			order.push('n1')
+			group.add(n2)
+			n2.start(0)
+		})
+		n2.onUpdate(() => {
+			order.push('n2')
+		})
+
+		a.start(0)
+		b.start(0)
+		group.add(a, b)
+
+		group.update(500)
+
+		test.deepEqual(order, ['a', 'b', 'n1', 'n2'])
+		test.equal(group.getAll().length, 4)
+		test.done()
+	},
+
+	'Group.update(time, false) keeps member-change semantics while auto-removing finished tweens'(test: Test): void {
+		const group = new TWEEN.Group()
+		const events: Array<string> = []
+
+		// `added` is created unstarted and is added from `finished`'s
+		// onComplete; with preserve=false the group passes autoStart=true, so
+		// the newly added tween is started and sampled in the same frame.
+		const added = new TWEEN.Tween({y: 0}).to({y: 1}, 1000)
+		const finished = new TWEEN.Tween({x: 0})
+			.to({x: 1}, 1000)
+			.onComplete(() => {
+				events.push('complete')
+				group.add(added)
+			})
+			.start(0)
+
+		group.add(finished)
+
+		group.update(1000, false)
+
+		test.deepEqual(events, ['complete'])
+		test.equal(group.getAll().length, 1)
+		test.equal(group.getAll()[0], added)
+		test.ok(added.isPlaying())
+		test.done()
+	},
 }
 
 type Test = {

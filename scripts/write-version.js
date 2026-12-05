@@ -1,5 +1,8 @@
 import fs from 'fs'
-import pkg from '../package.json' assert {type: 'json'}
+
+// Load package.json via read/parse instead of the `assert {type: 'json'}`
+// import attribute, which was removed in newer Node.js releases.
+const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 
 const {version} = pkg
 

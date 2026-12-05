@@ -292,6 +292,48 @@ TWEEN.removeAll() // 只移除tweenC
 
 这样，每个组件都可以处理创建、更新和销毁自己的补间集。
 
+### 在更新期间增删补间
+
+某个补间的更新回调（例如 `onUpdate` 或 `onComplete`）可能会向同一个组中
+加入新的补间，或移除组内的其他补间。`group.update()` 以确定的每帧语义来
+处理这些变更：
+
+- 一帧开始时会对当前成员做一次快照，并按稳定顺序遍历（补间 id 升序；在
+  通常用法中与创建/添加顺序一致）。
+- 在回调中加入的补间会被追加到本帧的工作列表末尾，并在**同一帧**内被采样
+  恰好一次：它排在帧开始时已存在的成员之后，也排在本轮更早加入的补间之后。
+- 每个补间在一次 `update()` 调用中最多被采样一次。重复添加（或重新添加）
+  一个已经在队列中或已经采样过的补间不会导致它被再次更新；即使回调把当前
+  正在更新的补间重新加入组中，更新循环也不会重复采样或无法结束。
+- 在轮到某个补间之前被移除的补间会被跳过（遍历时会实时解析成员）；
+  `group.removeAll()` 会清空本帧剩余的工作集合。已移除的补间不会在本帧
+  末尾被再次更新，也不会重新出现在组中。
+- 以上规则在默认的 `preserve = true` 以及已废弃的 `preserve = false`
+  参数下完全一致；只有后者会额外自动移除已经更新完成的补间。
+
+```js
+const group = new TWEEN.Group()
+
+const tweenA = new TWEEN.Tween(objA)
+	.to({x: 10}, 1000)
+	.onUpdate(() => {
+		// 在这里加入 tweenB：它会在本次 group.update() 调用中稍后被更新一次。
+		// 显式启动它，使其处于播放状态。
+		group.add(tweenB)
+		tweenB.start()
+	})
+	.start(0)
+
+const tweenB = new TWEEN.Tween(objB).to({x: 10}, 1000)
+
+group.add(tweenA)
+
+function animate(time) {
+	requestAnimationFrame(animate)
+	group.update(time)
+}
+```
+
 ## 改变缓动功能（别名：让它弹）
 
 Tween.js 将以线性方式执行值之间的插值（即缓动），因此变化将与经过的时间成正比。 这是可以预见的，但在视觉上也很无趣。 不用担心——可以使用缓动方法轻松更改此行为。 例如：

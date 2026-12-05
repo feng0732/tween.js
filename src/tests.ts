@@ -2742,6 +2742,349 @@ export const tests = {
 
 		test.done()
 	},
+
+	// Independent per-group logical clocks (dual-scene shared render loop)
+
+	'Group clock is disabled by default and keeps legacy absolute-time passthrough'(test: Test): void {
+		const group = new TWEEN.Group()
+
+		test.equal(group.isClockEnabled(), false)
+		test.equal(group.getTimeScale(), 1)
+		test.equal(group.getCurrentTime(), 0)
+
+		const obj = {x: 0}
+		const tween = new TWEEN.Tween(obj, group).to({x: 1}, 1000)
+
+		tween.start(0)
+
+		group.update(500)
+		test.equal(obj.x, 0.5)
+		// In legacy mode the group does not accumulate its own clock.
+		test.equal(group.getCurrentTime(), 0)
+
+		group.update(1000)
+		test.equal(obj.x, 1)
+		test.equal(tween.isPlaying(), false)
+
+		test.done()
+	},
+
+	'Two groups sharing one wall-clock frame advance their independent clocks at different rates'(test: Test): void {
+		const sceneA = new TWEEN.Group()
+		const sceneB = new TWEEN.Group()
+
+		sceneA.setTimeScale(1)
+		sceneB.setTimeScale(2)
+
+		test.ok(sceneA.isClockEnabled())
+		test.ok(sceneB.isClockEnabled())
+
+		const objA = {x: 0}
+		const objB = {x: 0}
+
+		// Started without an explicit time: each tween anchors to its own
+		// scene clock, which is still at 0 before the first frame.
+		new TWEEN.Tween(objA, sceneA).to({x: 1}, 1000).start()
+		new TWEEN.Tween(objB, sceneB).to({x: 1}, 1000).start()
+
+		// First frame of the shared loop only establishes the wall baseline.
+		sceneA.update(0)
+		sceneB.update(0)
+
+		test.equal(sceneA.getCurrentTime(), 0)
+		test.equal(sceneB.getCurrentTime(), 0)
+		test.equal(objA.x, 0)
+		test.equal(objB.x, 0)
+
+		// Same wall frame (100ms), different rates.
+		sceneA.update(100)
+		sceneB.update(100)
+
+		test.equal(sceneA.getCurrentTime(), 100)
+		test.equal(sceneB.getCurrentTime(), 200)
+		test.equal(objA.x, 0.1)
+		test.equal(objB.x, 0.2)
+
+		sceneA.update(200)
+		sceneB.update(200)
+
+		test.equal(sceneA.getCurrentTime(), 200)
+		test.equal(sceneB.getCurrentTime(), 400)
+		test.equal(objA.x, 0.2)
+		test.equal(objB.x, 0.4)
+
+		test.done()
+	},
+
+	'Changing a group time scale mid-way keeps tween position continuous'(test: Test): void {
+		const group = new TWEEN.Group()
+		// Property setter is equivalent to setTimeScale().
+		group.timeScale = 2
+
+		const obj = {x: 0}
+		new TWEEN.Tween(obj, group).to({x: 1}, 1000).start()
+
+		const values: number[] = []
+
+		group.update(0)
+		values.push(obj.x)
+
+		group.update(100) // 100 wall ms * 2 = 200 logical ms
+		values.push(obj.x)
+
+		// Change speed between frames: the accumulated clock is preserved.
+		group.setTimeScale(1)
+		test.equal(group.getTimeScale(), 1)
+		test.equal(group.timeScale, 1)
+
+		group.update(200) // 100 wall ms * 1 = +100 logical ms -> 300
+		values.push(obj.x)
+
+		group.update(300) // another +100 -> 400
+		values.push(obj.x)
+
+		test.deepEqual(values, [0, 0.2, 0.3, 0.4])
+		test.equal(group.getCurrentTime(), 400)
+		// The value at the rate-change boundary never jumps backwards.
+		test.ok(values[2] > values[1])
+
+		test.done()
+	},
+
+	'A tween added after the clock started begins at the owning scene current time'(test: Test): void {
+		const group = new TWEEN.Group()
+		group.setTimeScale(1)
+
+		group.update(0)
+		group.update(100) // scene logical time is now 100ms
+
+		const lateObj = {x: 0}
+		let updatePortion = -1
+		const lateTween = new TWEEN.Tween(lateObj, group)
+			.to({x: 1}, 1000)
+			.onUpdate((_object, elapsed) => {
+				updatePortion = elapsed
+			})
+			.start()
+
+		test.equal(group.getCurrentTime(), 100)
+
+		group.update(200) // scene time 200; the late tween has only lived 100 logical ms
+		test.equal(lateObj.x, 0.1)
+		test.equal(updatePortion, 0.1)
+
+		group.update(1100) // scene time 1100; late tween reaches its 1000ms duration
+		test.equal(lateObj.x, 1)
+		test.equal(lateTween.isPlaying(), false)
+
+		test.done()
+	},
+
+	'A tween auto-started through update(time, false) anchors to the clock time'(test: Test): void {
+		const group = new TWEEN.Group()
+		group.setTimeScale(2)
+
+		const obj = {x: 0}
+		const tween = new TWEEN.Tween(obj, group).to({x: 1}, 1000)
+
+		// Not started yet; the deprecated preserve=false path auto-starts it.
+		group.update(0, false)
+		test.equal(tween.isPlaying(), true)
+		test.equal(obj.x, 0)
+
+		group.update(500, false) // 500 wall ms * 2 = 1000 logical ms -> completes
+		test.equal(obj.x, 1)
+		test.equal(tween.isPlaying(), false)
+		// preserve=false removes finished tweens from the group.
+		test.equal(group.getAll().length, 0)
+
+		test.done()
+	},
+
+	'Setting time scale to zero freezes the group clock and its tweens'(test: Test): void {
+		const group = new TWEEN.Group()
+		group.setTimeScale(0)
+
+		const obj = {x: 0}
+		new TWEEN.Tween(obj, group).to({x: 1}, 1000).start()
+
+		group.update(0)
+		group.update(1000) // delta * 0 keeps the logical clock at 0
+
+		test.equal(group.getCurrentTime(), 0)
+		test.equal(obj.x, 0)
+
+		group.setTimeScale(1)
+		group.update(2000) // 1000 wall ms at rate 1 -> logical time 1000 -> finished
+
+		test.equal(group.getCurrentTime(), 1000)
+		test.equal(obj.x, 1)
+
+		test.done()
+	},
+
+	'Clock speed, rate and playbackRate aliases all drive the same clock'(test: Test): void {
+		const group = new TWEEN.Group()
+
+		group.setSpeed(2)
+		test.equal(group.getSpeed(), 2)
+		test.equal(group.timeScale, 2)
+		test.ok(group.isClockEnabled())
+
+		group.speed = 0.5
+		test.equal(group.getSpeed(), 0.5)
+
+		group.setRate(3)
+		test.equal(group.getRate(), 3)
+		test.equal(group.rate, 3)
+		test.equal(group.playbackRate, 3)
+
+		group.rate = 1.25
+		test.equal(group.getRate(), 1.25)
+		test.equal(group.getTimeScale(), 1.25)
+
+		group.setPlaybackRate(1.5)
+		test.equal(group.getPlaybackRate(), 1.5)
+		test.equal(group.playbackRate, 1.5)
+		test.equal(group.getTimeScale(), 1.5)
+
+		group.playbackRate = 0.25
+		test.equal(group.getPlaybackRate(), 0.25)
+		test.equal(group.setTimeScale(4), group)
+		test.equal(group.timeScale, 4)
+
+		test.done()
+	},
+
+	'Clock constructor options configure an independent clock'(test: Test): void {
+		const group = new TWEEN.Group({timeScale: 2, currentTime: 50})
+
+		test.ok(group.isClockEnabled())
+		test.equal(group.getTimeScale(), 2)
+		test.equal(group.getCurrentTime(), 50)
+
+		const obj = {x: 0}
+		new TWEEN.Tween(obj, group).to({x: 1}, 1000).start()
+
+		// First frame establishes the wall baseline; the clock keeps its
+		// initial logical time (50) and advances from there.
+		group.update(0)
+		test.equal(group.getCurrentTime(), 50)
+
+		group.update(100) // +100 wall ms * 2 = +200 logical ms -> 250
+		test.equal(group.getCurrentTime(), 250)
+		// The tween anchored at the initial scene time (50), so its elapsed
+		// time is 250 - 50 = 200ms -> 0.2.
+		test.equal(obj.x, 0.2)
+
+		test.done()
+	},
+
+	'Fractional wall-frame deltas are scaled by the group rate'(test: Test): void {
+		const group = new TWEEN.Group()
+		group.setTimeScale(0.5)
+
+		const obj = {x: 0}
+		new TWEEN.Tween(obj, group).to({x: 1}, 1000).start()
+
+		group.update(0)
+		group.update(16.6667)
+
+		const expectedLogical = 16.6667 * 0.5
+		test.equal(group.getCurrentTime(), expectedLogical)
+		test.ok(Math.abs(obj.x - expectedLogical / 1000) < 1e-12, `obj.x=${obj.x}`)
+
+		test.done()
+	},
+
+	'A clock-enabled group stays isolated from the legacy global TWEEN group'(test: Test): void {
+		TWEEN.removeAll()
+
+		const clockGroup = new TWEEN.Group()
+		clockGroup.setTimeScale(2)
+
+		const clockObj = {x: 0}
+		new TWEEN.Tween(clockObj, clockGroup).to({x: 1}, 1000).start()
+
+		const globalObj = {x: 0}
+		new TWEEN.Tween(globalObj, true).to({x: 1}, 1000).start(0)
+
+		// Drive the clock group with two frames so its accumulator moves.
+		clockGroup.update(0)
+		clockGroup.update(100) // logical 200 -> clockObj at 0.2
+		test.equal(clockObj.x, 0.2)
+
+		// The global group is still a legacy absolute-time group.
+		TWEEN.update(100)
+		test.equal(globalObj.x, 0.1)
+
+		// Driving the global group does not move the clock group's clock.
+		test.equal(clockGroup.getCurrentTime(), 200)
+
+		TWEEN.removeAll()
+		test.done()
+	},
+
+	'Dual scenes in one shared render loop use independent continuous clocks with late additions'(test: Test): void {
+		// The convergence scenario: two scenes rendered by one rAF loop, each
+		// with its own logical clock and playback rate.
+		const sceneA = new TWEEN.Group()
+		const sceneB = new TWEEN.Group()
+		sceneA.setTimeScale(1)
+		sceneB.setTimeScale(2)
+
+		const objA = {x: 0}
+		const objB = {x: 0}
+		const objLateA = {x: 0}
+
+		new TWEEN.Tween(objA, sceneA).to({x: 1}, 1000).start()
+		new TWEEN.Tween(objB, sceneB).to({x: 1}, 1000).start()
+
+		const aValues: number[] = []
+		const bValues: number[] = []
+		const wallFrames = [0, 100, 200, 300, 400]
+
+		for (const wallTime of wallFrames) {
+			// Same wall-clock frame feeds both scenes.
+			sceneA.update(wallTime)
+			sceneB.update(wallTime)
+
+			aValues.push(objA.x)
+			bValues.push(objB.x)
+
+			if (wallTime === 200) {
+				// Mid-way speed change for scene B: 2x -> 1x. The accumulated
+				// logical time (400ms) is preserved, so B's motion is continuous.
+				sceneB.setTimeScale(1)
+			}
+
+			if (wallTime === 300) {
+				// A new animation joins scene A after the loop has started; it
+				// must anchor at scene A's current logical time (300ms).
+				new TWEEN.Tween(objLateA, sceneA).to({x: 1}, 1000).start()
+			}
+		}
+
+		// Scene A runs at 1x throughout: logical times 0,100,200,300,400.
+		test.deepEqual(aValues, [0, 0.1, 0.2, 0.3, 0.4])
+		test.equal(sceneA.getCurrentTime(), 400)
+
+		// Scene B runs at 2x for the first two deltas (logical 200, 400) and
+		// at 1x for the last two (logical 500, 600): values are continuous
+		// across the rate change (0.4 -> 0.5, no jump).
+		test.deepEqual(bValues, [0, 0.2, 0.4, 0.5, 0.6])
+		test.equal(sceneB.getCurrentTime(), 600)
+
+		// The late tween joined A at logical 300 and advanced 100 logical ms
+		// by the final frame, so it is at 0.1 rather than starting at 0 now.
+		test.equal(objLateA.x, 0.1)
+
+		// Both scenes' tweens are still managed by their own groups.
+		test.equal(sceneA.getAll().length, 2)
+		test.equal(sceneB.getAll().length, 1)
+
+		test.done()
+	},
 }
 
 type Test = {

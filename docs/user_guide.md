@@ -320,6 +320,67 @@ Remove all tween from a group.
 Update all tweens in a group, with an optional time value. If time value is not
 supplied, it default to the current time.
 
+### Independent logical clocks and playback rates
+
+A `Group` can own an independent logical clock. This is useful when several
+scenes share one `requestAnimationFrame` render loop but need to advance at
+different playback rates: feed the same wall-clock frame timestamp to every
+group, and each group advances its own clock by the elapsed wall time
+multiplied by its rate.
+
+By default a group keeps the historical behavior: the `time` argument of
+`group.update(time)` is forwarded to its tweens as an absolute timeline
+timestamp. Calling `group.setTimeScale(rate)` (or assigning
+`group.timeScale = rate`) activates the group's clock. From then on,
+`group.update(wallTime)` accumulates
+`(wallTime - previousWallTime) * rate` into the group's logical time and
+updates its tweens with that logical time instead of the raw wall timestamp.
+
+- A rate of `1` (the default) advances the clock in real time; `2` advances
+  twice as fast; `0` freezes the scene.
+- The logical time is accumulated, never recomputed from the wall clock and
+  the rate. Changing the rate between frames therefore never resets the clock
+  and keeps every running tween's position continuous; only the delta of
+  subsequent frames uses the new rate.
+- A tween started without an explicit start time while it belongs to a
+  clock-enabled group is anchored at the group's current logical time, so
+  animations added after the loop has started join their scene at the scene's
+  current moment.
+
+```js
+const sceneA = new Group()
+const sceneB = new Group()
+sceneA.setTimeScale(1) // normal speed
+sceneB.setTimeScale(2) // double speed
+
+const tweenA = new Tween(objectA).to({x: 100}, 1000)
+sceneA.add(tweenA)
+tweenA.start()
+
+const tweenB = new Tween(objectB).to({x: 100}, 1000)
+sceneB.add(tweenB)
+tweenB.start()
+
+function animate(wallTime) {
+	requestAnimationFrame(animate)
+	// The same wall-clock frame drives both scenes, each with its own clock.
+	sceneA.update(wallTime)
+	sceneB.update(wallTime)
+}
+requestAnimationFrame(animate)
+
+// Change a scene's speed at any time; its animation position stays continuous.
+sceneB.setTimeScale(0.5)
+```
+
+The current logical time is exposed by `group.getCurrentTime()` (alias
+`group.getTime()`), and the rate can also be read and set through the
+`speed`, `rate` and `playbackRate` aliases, e.g. `group.setSpeed(2)`,
+`group.setRate(0.5)` or `group.playbackRate = 1`. A clock can be configured up
+front with `new Group({timeScale: 2, currentTime: 0})` and reset with
+`group.resetClock(time?)`. The global `TWEEN` group keeps the legacy
+absolute-time behavior unless you explicitly call `TWEEN.setTimeScale(...)`.
+
 ## Changing the easing function (AKA make it bouncy)
 
 Tween.js will perform the interpolation between values (i.e. the easing) in a linear manner, so the change will be directly proportional to the elapsed time. This is predictable but also quite uninteresting visually wise. Worry not--this behaviour can be easily changed using the `easing` method. For example:

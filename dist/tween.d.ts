@@ -106,6 +106,17 @@ declare class Tween<T extends UnknownProps = any> {
     dynamic(dynamic?: boolean): this;
     start(time?: number, overrideStartingValues?: boolean): this;
     startFromCurrentValues(time?: number): this;
+    /**
+     * Resolve the timeline time to use for a start/pause/resume operation.
+     *
+     * An explicit `time` always wins and keeps the historical absolute-time
+     * behavior. When no time is given and the tween belongs to a group with
+     * an active independent clock, the group's current logical time is used,
+     * so animations started (or paused/resumed) without an explicit timestamp
+     * join the group's scene timeline at its current moment. Otherwise the
+     * wall clock (`performance.now()`) is used, as before.
+     */
+    private _resolveClockTime;
     private _setupProperties;
     stop(): this;
     end(): this;
@@ -157,21 +168,162 @@ declare class Tween<T extends UnknownProps = any> {
 type UnknownProps = Record<string, any>;
 
 /**
+ * Options accepted by the {@link Group} constructor as an alternative to
+ * passing tweens directly.
+ */
+interface GroupOptions {
+    /** Playback rate multiplier of the group's independent clock (default: 1). */
+    timeScale?: number;
+    /** Alias for {@link GroupOptions.timeScale}. */
+    speed?: number;
+    /** Alias for {@link GroupOptions.timeScale}. */
+    rate?: number;
+    /** Alias for {@link GroupOptions.timeScale}. */
+    playbackRate?: number;
+    /** Initial logical time of the clock, in milliseconds (default: 0). */
+    currentTime?: number;
+}
+/**
  * Controlling groups of tweens
  *
  * Using the TWEEN singleton to manage your tweens can cause issues in large apps with many components.
  * In these cases, you may want to create your own smaller groups of tween
+ *
+ * ## Independent logical clocks
+ *
+ * Every group owns its own logical clock. By default the group behaves exactly
+ * as before: the `time` argument passed to {@link Group.update} is forwarded
+ * to its tweens as an absolute timeline timestamp.
+ *
+ * As soon as a playback rate is configured (via {@link Group.setTimeScale} or
+ * the {@link Group.timeScale} property), the group switches to clock mode:
+ * `update(wallTime)` treats its argument as a wall-clock frame timestamp and
+ * advances the group's logical clock by the elapsed wall time multiplied by
+ * the current rate. Several groups sharing one render loop can therefore run
+ * at different rates while receiving the same frame timestamp:
+ *
+ * ```js
+ * const sceneA = new Group()
+ * const sceneB = new Group()
+ * sceneA.setTimeScale(1)
+ * sceneB.setTimeScale(2)
+ *
+ * function renderLoop(wallTime) {
+ *   requestAnimationFrame(renderLoop)
+ *   sceneA.update(wallTime)
+ *   sceneB.update(wallTime)
+ * }
+ * ```
+ *
+ * The logical time is accumulated, never recomputed from the wall clock and
+ * the rate, so changing the rate between frames keeps every running tween's
+ * position continuous. Tweens started without an explicit start time while
+ * belonging to a clock-enabled group start at the group's current logical
+ * time, so animations added later join their scene at the scene's present
+ * moment.
  */
 declare class Group {
     private _tweens;
     private _tweensAddedDuringUpdate;
+    /**
+     * Logical time of this group's independent clock, in milliseconds.
+     *
+     * In the default (legacy) mode this stays `0`; the time forwarded to
+     * tweens is the argument of {@link Group.update}. Once a playback rate is
+     * configured it is the accumulated, rate-scaled scene time.
+     */
+    private _clockTime;
+    /** Wall-clock timestamp of the previous clock-driven frame; `null` before the first one. */
+    private _clockLastWallTime;
+    /** Playback rate multiplier applied to each wall-clock delta. */
+    private _timeScale;
+    /** Whether {@link Group.update} drives the independent clock instead of forwarding its argument. */
+    private _clockEnabled;
     constructor(...tweens: Tween[]);
+    constructor(options: GroupOptions);
+    private _applyOptions;
     getAll(): Array<Tween>;
     removeAll(): void;
     add(...tweens: Tween[]): void;
     remove(...tweens: Tween[]): void;
     /** Return true if all tweens in the group are not paused or playing. */
     allStopped(): boolean;
+    /**
+     * Whether this group's independent logical clock is active.
+     *
+     * The clock is activated the first time a playback rate is configured
+     * (through {@link Group.setTimeScale}, the {@link Group.timeScale} setter
+     * or one of the speed/rate/playbackRate aliases, or the constructor
+     * options).
+     */
+    isClockEnabled(): boolean;
+    /**
+     * Current logical time of the group's clock, in milliseconds.
+     *
+     * This is the time at which a tween started without an explicit start
+     * time is anchored while the clock is enabled.
+     */
+    getCurrentTime(): number;
+    /** Alias of {@link Group.getCurrentTime}. */
+    getTime(): number;
+    /** Current playback rate multiplier of the group's clock (default: `1`). */
+    getTimeScale(): number;
+    /**
+     * Set the playback rate of the group's independent clock and activate
+     * clock mode.
+     *
+     * - `1` advances the clock in real time.
+     * - `2` (or any value greater than `1`) advances it faster than the wall
+     *   clock.
+     * - `0` freezes the clock (and therefore every tween in the group).
+     * - Negative values are accepted but tween timelines are designed to move
+     *   forward; use `yoyo` for reversed playback.
+     *
+     * Changing the rate between frames never resets the accumulated logical
+     * time, so running animations keep their position continuous; only the
+     * delta accumulated by subsequent frames uses the new rate.
+     */
+    setTimeScale(timeScale: number): this;
+    /**
+     * Playback rate multiplier of the group's independent clock. Setting it
+     * activates clock mode; see {@link Group.setTimeScale}.
+     */
+    get timeScale(): number;
+    set timeScale(timeScale: number);
+    /** Alias of {@link Group.getTimeScale}. */
+    getSpeed(): number;
+    /** Alias of {@link Group.setTimeScale}. */
+    setSpeed(speed: number): this;
+    get speed(): number;
+    set speed(speed: number);
+    /** Alias of {@link Group.getTimeScale}. */
+    getRate(): number;
+    /** Alias of {@link Group.setTimeScale}. */
+    setRate(rate: number): this;
+    get rate(): number;
+    set rate(rate: number);
+    /** Alias of {@link Group.getTimeScale}. */
+    getPlaybackRate(): number;
+    /** Alias of {@link Group.setTimeScale}. */
+    setPlaybackRate(playbackRate: number): this;
+    get playbackRate(): number;
+    set playbackRate(playbackRate: number);
+    /**
+     * Reset the group's logical clock to `time` (default `0`) and clear the
+     * wall-clock baseline. The next {@link Group.update} frame establishes a
+     * fresh baseline without advancing the clock.
+     */
+    resetClock(time?: number): this;
+    /**
+     * Advance the logical clock by the wall-clock delta since the previous
+     * frame, multiplied by the current time scale.
+     *
+     * The first frame only establishes the wall-clock baseline and advances
+     * nothing, so a clock-driven scene whose frames start at an arbitrary
+     * wall timestamp still begins its logical timeline at `0` (or at the time
+     * given to {@link Group.resetClock}).
+     */
+    private _advanceClock;
     update(time?: number): void;
     /**
      * @deprecated The `preserve` parameter is now defaulted to `true` and will
@@ -719,4 +871,4 @@ declare const exports: {
     };
 };
 
-export { Easing, Group, Interpolation, Sequence, Tween, VERSION, add, exports as default, getAll, nextId, now, remove, removeAll, update };
+export { Easing, Group, GroupOptions, Interpolation, Sequence, Tween, VERSION, add, exports as default, getAll, nextId, now, remove, removeAll, update };

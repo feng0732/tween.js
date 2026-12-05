@@ -220,17 +220,80 @@ var now = function () { return performance.now(); };
  *
  * Using the TWEEN singleton to manage your tweens can cause issues in large apps with many components.
  * In these cases, you may want to create your own smaller groups of tween
+ *
+ * ## Independent logical clocks
+ *
+ * Every group owns its own logical clock. By default the group behaves exactly
+ * as before: the `time` argument passed to {@link Group.update} is forwarded
+ * to its tweens as an absolute timeline timestamp.
+ *
+ * As soon as a playback rate is configured (via {@link Group.setTimeScale} or
+ * the {@link Group.timeScale} property), the group switches to clock mode:
+ * `update(wallTime)` treats its argument as a wall-clock frame timestamp and
+ * advances the group's logical clock by the elapsed wall time multiplied by
+ * the current rate. Several groups sharing one render loop can therefore run
+ * at different rates while receiving the same frame timestamp:
+ *
+ * ```js
+ * const sceneA = new Group()
+ * const sceneB = new Group()
+ * sceneA.setTimeScale(1)
+ * sceneB.setTimeScale(2)
+ *
+ * function renderLoop(wallTime) {
+ *   requestAnimationFrame(renderLoop)
+ *   sceneA.update(wallTime)
+ *   sceneB.update(wallTime)
+ * }
+ * ```
+ *
+ * The logical time is accumulated, never recomputed from the wall clock and
+ * the rate, so changing the rate between frames keeps every running tween's
+ * position continuous. Tweens started without an explicit start time while
+ * belonging to a clock-enabled group start at the group's current logical
+ * time, so animations added later join their scene at the scene's present
+ * moment.
  */
 var Group = /** @class */ (function () {
     function Group() {
-        var tweens = [];
+        var args = [];
         for (var _i = 0; _i < arguments.length; _i++) {
-            tweens[_i] = arguments[_i];
+            args[_i] = arguments[_i];
         }
         this._tweens = {};
         this._tweensAddedDuringUpdate = {};
-        this.add.apply(this, tweens);
+        /**
+         * Logical time of this group's independent clock, in milliseconds.
+         *
+         * In the default (legacy) mode this stays `0`; the time forwarded to
+         * tweens is the argument of {@link Group.update}. Once a playback rate is
+         * configured it is the accumulated, rate-scaled scene time.
+         */
+        this._clockTime = 0;
+        /** Wall-clock timestamp of the previous clock-driven frame; `null` before the first one. */
+        this._clockLastWallTime = null;
+        /** Playback rate multiplier applied to each wall-clock delta. */
+        this._timeScale = 1;
+        /** Whether {@link Group.update} drives the independent clock instead of forwarding its argument. */
+        this._clockEnabled = false;
+        for (var _a = 0, args_1 = args; _a < args_1.length; _a++) {
+            var arg = args_1[_a];
+            if (arg !== null && typeof arg === 'object' && typeof arg.getId !== 'function') {
+                this._applyOptions(arg);
+            }
+            else {
+                this.add(arg);
+            }
+        }
     }
+    Group.prototype._applyOptions = function (options) {
+        var _a, _b, _c;
+        var scale = (_c = (_b = (_a = options.timeScale) !== null && _a !== void 0 ? _a : options.speed) !== null && _b !== void 0 ? _b : options.rate) !== null && _c !== void 0 ? _c : options.playbackRate;
+        if (scale !== undefined)
+            this.setTimeScale(scale);
+        if (options.currentTime !== undefined)
+            this.resetClock(options.currentTime);
+    };
     Group.prototype.getAll = function () {
         var _this = this;
         return Object.keys(this._tweens).map(function (tweenId) { return _this._tweens[tweenId]; });
@@ -272,9 +335,167 @@ var Group = /** @class */ (function () {
     Group.prototype.allStopped = function () {
         return this.getAll().every(function (tween) { return !tween.isPlaying(); });
     };
+    /**
+     * Whether this group's independent logical clock is active.
+     *
+     * The clock is activated the first time a playback rate is configured
+     * (through {@link Group.setTimeScale}, the {@link Group.timeScale} setter
+     * or one of the speed/rate/playbackRate aliases, or the constructor
+     * options).
+     */
+    Group.prototype.isClockEnabled = function () {
+        return this._clockEnabled;
+    };
+    /**
+     * Current logical time of the group's clock, in milliseconds.
+     *
+     * This is the time at which a tween started without an explicit start
+     * time is anchored while the clock is enabled.
+     */
+    Group.prototype.getCurrentTime = function () {
+        return this._clockTime;
+    };
+    /** Alias of {@link Group.getCurrentTime}. */
+    Group.prototype.getTime = function () {
+        return this._clockTime;
+    };
+    /** Current playback rate multiplier of the group's clock (default: `1`). */
+    Group.prototype.getTimeScale = function () {
+        return this._timeScale;
+    };
+    /**
+     * Set the playback rate of the group's independent clock and activate
+     * clock mode.
+     *
+     * - `1` advances the clock in real time.
+     * - `2` (or any value greater than `1`) advances it faster than the wall
+     *   clock.
+     * - `0` freezes the clock (and therefore every tween in the group).
+     * - Negative values are accepted but tween timelines are designed to move
+     *   forward; use `yoyo` for reversed playback.
+     *
+     * Changing the rate between frames never resets the accumulated logical
+     * time, so running animations keep their position continuous; only the
+     * delta accumulated by subsequent frames uses the new rate.
+     */
+    Group.prototype.setTimeScale = function (timeScale) {
+        var scale = Number(timeScale);
+        if (!Number.isFinite(scale))
+            return this;
+        this._timeScale = scale;
+        this._clockEnabled = true;
+        return this;
+    };
+    Object.defineProperty(Group.prototype, "timeScale", {
+        /**
+         * Playback rate multiplier of the group's independent clock. Setting it
+         * activates clock mode; see {@link Group.setTimeScale}.
+         */
+        get: function () {
+            return this._timeScale;
+        },
+        set: function (timeScale) {
+            this.setTimeScale(timeScale);
+        },
+        enumerable: false,
+        configurable: true
+    });
+    /** Alias of {@link Group.getTimeScale}. */
+    Group.prototype.getSpeed = function () {
+        return this._timeScale;
+    };
+    /** Alias of {@link Group.setTimeScale}. */
+    Group.prototype.setSpeed = function (speed) {
+        return this.setTimeScale(speed);
+    };
+    Object.defineProperty(Group.prototype, "speed", {
+        get: function () {
+            return this._timeScale;
+        },
+        set: function (speed) {
+            this.setTimeScale(speed);
+        },
+        enumerable: false,
+        configurable: true
+    });
+    /** Alias of {@link Group.getTimeScale}. */
+    Group.prototype.getRate = function () {
+        return this._timeScale;
+    };
+    /** Alias of {@link Group.setTimeScale}. */
+    Group.prototype.setRate = function (rate) {
+        return this.setTimeScale(rate);
+    };
+    Object.defineProperty(Group.prototype, "rate", {
+        get: function () {
+            return this._timeScale;
+        },
+        set: function (rate) {
+            this.setTimeScale(rate);
+        },
+        enumerable: false,
+        configurable: true
+    });
+    /** Alias of {@link Group.getTimeScale}. */
+    Group.prototype.getPlaybackRate = function () {
+        return this._timeScale;
+    };
+    /** Alias of {@link Group.setTimeScale}. */
+    Group.prototype.setPlaybackRate = function (playbackRate) {
+        return this.setTimeScale(playbackRate);
+    };
+    Object.defineProperty(Group.prototype, "playbackRate", {
+        get: function () {
+            return this._timeScale;
+        },
+        set: function (playbackRate) {
+            this.setTimeScale(playbackRate);
+        },
+        enumerable: false,
+        configurable: true
+    });
+    /**
+     * Reset the group's logical clock to `time` (default `0`) and clear the
+     * wall-clock baseline. The next {@link Group.update} frame establishes a
+     * fresh baseline without advancing the clock.
+     */
+    Group.prototype.resetClock = function (time) {
+        if (time === void 0) { time = 0; }
+        this._clockTime = time;
+        this._clockLastWallTime = null;
+        return this;
+    };
+    /**
+     * Advance the logical clock by the wall-clock delta since the previous
+     * frame, multiplied by the current time scale.
+     *
+     * The first frame only establishes the wall-clock baseline and advances
+     * nothing, so a clock-driven scene whose frames start at an arbitrary
+     * wall timestamp still begins its logical timeline at `0` (or at the time
+     * given to {@link Group.resetClock}).
+     */
+    Group.prototype._advanceClock = function (wallTime) {
+        if (this._clockLastWallTime === null) {
+            this._clockLastWallTime = wallTime;
+            return this._clockTime;
+        }
+        var wallDelta = wallTime - this._clockLastWallTime;
+        this._clockLastWallTime = wallTime;
+        // Wall-clock frames are monotonic; ignore duplicate or out-of-order
+        // timestamps rather than moving the logical clock backwards.
+        if (wallDelta > 0) {
+            this._clockTime += wallDelta * this._timeScale;
+        }
+        return this._clockTime;
+    };
     Group.prototype.update = function (time, preserve) {
         if (time === void 0) { time = now(); }
         if (preserve === void 0) { preserve = true; }
+        // In clock mode `time` is a wall-clock frame timestamp; convert it to
+        // the group's independent logical time before updating tweens. The
+        // clock must advance even when the group currently has no tweens, so
+        // that animations added later start at the scene's current time.
+        var updateTime = this._clockEnabled ? this._advanceClock(time) : time;
         var tweenIds = Object.keys(this._tweens);
         if (tweenIds.length === 0)
             return;
@@ -288,7 +509,7 @@ var Group = /** @class */ (function () {
             for (var i = 0; i < tweenIds.length; i++) {
                 var tween = this._tweens[tweenIds[i]];
                 var autoStart = !preserve;
-                if (tween && tween.update(time, autoStart) === false && !preserve)
+                if (tween && tween.update(updateTime, autoStart) === false && !preserve)
                     this.remove(tween);
             }
             tweenIds = Object.keys(this._tweensAddedDuringUpdate);
@@ -469,7 +690,6 @@ var Tween = /** @class */ (function () {
         return this;
     };
     Tween.prototype.start = function (time, overrideStartingValues) {
-        if (time === void 0) { time = now(); }
         if (overrideStartingValues === void 0) { overrideStartingValues = false; }
         if (this._isPlaying) {
             return this;
@@ -489,7 +709,7 @@ var Tween = /** @class */ (function () {
         this._onStartCallbackFired = false;
         this._onEveryStartCallbackFired = false;
         this._isChainStopped = false;
-        this._startTime = time;
+        this._startTime = this._resolveClockTime(time);
         this._startTime += this._delayTime;
         if (!this._propertiesAreSetUp || overrideStartingValues) {
             this._propertiesAreSetUp = true;
@@ -506,6 +726,26 @@ var Tween = /** @class */ (function () {
     };
     Tween.prototype.startFromCurrentValues = function (time) {
         return this.start(time, true);
+    };
+    /**
+     * Resolve the timeline time to use for a start/pause/resume operation.
+     *
+     * An explicit `time` always wins and keeps the historical absolute-time
+     * behavior. When no time is given and the tween belongs to a group with
+     * an active independent clock, the group's current logical time is used,
+     * so animations started (or paused/resumed) without an explicit timestamp
+     * join the group's scene timeline at its current moment. Otherwise the
+     * wall clock (`performance.now()`) is used, as before.
+     */
+    Tween.prototype._resolveClockTime = function (time) {
+        if (time !== undefined) {
+            return time;
+        }
+        var group = this._group;
+        if (group !== undefined && group.isClockEnabled()) {
+            return group.getCurrentTime();
+        }
+        return now();
     };
     Tween.prototype._setupProperties = function (_object, _valuesStart, _valuesEnd, _valuesStartRepeat, overrideStartingValues) {
         for (var property in _valuesEnd) {
@@ -603,21 +843,19 @@ var Tween = /** @class */ (function () {
         return this;
     };
     Tween.prototype.pause = function (time) {
-        if (time === void 0) { time = now(); }
         if (this._isPaused || !this._isPlaying) {
             return this;
         }
         this._isPaused = true;
-        this._pauseStart = time;
+        this._pauseStart = this._resolveClockTime(time);
         return this;
     };
     Tween.prototype.resume = function (time) {
-        if (time === void 0) { time = now(); }
         if (!this._isPaused || !this._isPlaying) {
             return this;
         }
         this._isPaused = false;
-        this._startTime += time - this._pauseStart;
+        this._startTime += this._resolveClockTime(time) - this._pauseStart;
         this._pauseStart = 0;
         return this;
     };
@@ -729,6 +967,12 @@ var Tween = /** @class */ (function () {
             else
                 return false;
         }
+        // `end()` sets `_goToEnd` before calling update. Capture it so the
+        // terminal state is reached deterministically even when the
+        // synthesized end timestamp suffers floating-point rounding
+        // (e.g. `(startTime + duration) - startTime` with a fractional
+        // `performance.now()` anchor can land a hair below `duration`).
+        var forceEnd = this._goToEnd;
         this._goToEnd = false;
         if (time < this._startTime) {
             return true;
@@ -751,6 +995,8 @@ var Tween = /** @class */ (function () {
         var calculateElapsedPortion = function () {
             if (_this._duration === 0)
                 return 1;
+            if (forceEnd)
+                return 1;
             if (elapsedTime > totalTime) {
                 return 1;
             }
@@ -771,7 +1017,7 @@ var Tween = /** @class */ (function () {
         if (this._onUpdateCallback) {
             this._onUpdateCallback(this._object, elapsed);
         }
-        if (this._duration === 0 || elapsedTime >= this._duration) {
+        if (this._duration === 0 || forceEnd || elapsedTime >= this._duration) {
             if (this._repeat > 0) {
                 var completeCount = Math.min(Math.trunc((elapsedTime - this._duration) / durationAndDelay) + 1, this._repeat);
                 if (isFinite(this._repeat)) {

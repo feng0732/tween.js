@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<title>Tween.js / dual scenes with independent clocks</title>
+		<meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+		<link href="css/style.css" media="screen" rel="stylesheet" type="text/css" />
+		<style type="text/css">
+			.scene {
+				margin: 12px 0;
+				padding: 12px;
+				border: 1px solid #ccc;
+				border-radius: 8px;
+				width: 760px;
+			}
+			.scene-head {
+				display: flex;
+				align-items: center;
+				gap: 12px;
+				font-size: 14px;
+				margin-bottom: 8px;
+			}
+			.scene-head strong {
+				width: 70px;
+			}
+			.clock-readout {
+				font-family: monospace;
+				min-width: 110px;
+			}
+			button {
+				padding: 4px 10px;
+				margin-right: 4px;
+				cursor: pointer;
+			}
+			.track {
+				position: relative;
+				width: 720px;
+				height: 76px;
+				background: #f6f6f6;
+				border-radius: 6px;
+				overflow: hidden;
+			}
+			.mover {
+				position: absolute;
+				left: 0;
+				top: 8px;
+				width: 40px;
+				height: 40px;
+				border-radius: 6px;
+			}
+			.spawn {
+				position: absolute;
+				left: 0;
+				top: 52px;
+				width: 16px;
+				height: 16px;
+				border-radius: 50%;
+			}
+			#a-box {
+				background: #e74c3c;
+			}
+			#b-box {
+				background: #27ae60;
+			}
+		</style>
+	</head>
+	<body>
+		<div id="info">
+			<h1><a href="http://github.com/tweenjs/tween.js">tween.js</a></h1>
+			<h2>20 _ dual scenes, independent clocks</h2>
+			<p>
+				Two scenes share one <code>requestAnimationFrame</code> loop but each <code>Group</code> owns an independent
+				logical clock. Change a scene's playback rate mid-way and its motion stays continuous; use &ldquo;Add
+				tween&rdquo; to spawn an animation that starts at that scene's current clock time.
+			</p>
+		</div>
+
+		<div class="scene" id="a-scene">
+			<div class="scene-head">
+				<strong>Scene A</strong>
+				<span class="clock-readout" id="a-time">0 ms</span>
+				<span>rate:</span>
+				<span id="a-controls">
+					<button type="button" data-rate="0.25">0.25x</button>
+					<button type="button" data-rate="0.5">0.5x</button>
+					<button type="button" data-rate="1">1x</button>
+					<button type="button" data-rate="2">2x</button>
+				</span>
+				<button type="button" id="a-add">Add tween</button>
+			</div>
+			<div class="track" id="a-track">
+				<div class="mover" id="a-box"></div>
+			</div>
+		</div>
+
+		<div class="scene" id="b-scene">
+			<div class="scene-head">
+				<strong>Scene B</strong>
+				<span class="clock-readout" id="b-time">0 ms</span>
+				<span>rate:</span>
+				<span id="b-controls">
+					<button type="button" data-rate="0.25">0.25x</button>
+					<button type="button" data-rate="0.5">0.5x</button>
+					<button type="button" data-rate="1">1x</button>
+					<button type="button" data-rate="2">2x</button>
+				</span>
+				<button type="button" id="b-add">Add tween</button>
+			</div>
+			<div class="track" id="b-track">
+				<div class="mover" id="b-box"></div>
+			</div>
+		</div>
+
+		<script type="module">
+			import {Tween, Group, Easing} from '../dist/tween.esm.js'
+
+			const TRAVEL = 680
+
+			function createScene(id, initialRate, spawnColor) {
+				// Each scene is its own group with its own logical clock.
+				const group = new Group()
+				group.setTimeScale(initialRate)
+
+				const track = document.getElementById(`${id}-track`)
+				const box = document.getElementById(`${id}-box`)
+				const timeLabel = document.getElementById(`${id}-time`)
+				const controls = document.getElementById(`${id}-controls`)
+				const addButton = document.getElementById(`${id}-add`)
+
+				// Main looping motion; started without an explicit time so it
+				// anchors at the group clock's current moment (0 at boot).
+				const motion = {progress: 0}
+				new Tween(motion, group)
+					.to({progress: 1}, 4000)
+					.easing(Easing.Linear.None)
+					.repeat(Infinity)
+					.yoyo(true)
+					.onUpdate(object => {
+						box.style.transform = `translateX(${object.progress * TRAVEL}px)`
+					})
+					.start()
+
+				// Mid-way rate changes only affect subsequent frame deltas; the
+				// accumulated clock and every tween's position stay continuous.
+				controls.querySelectorAll('button[data-rate]').forEach(button => {
+					button.addEventListener('click', () => {
+						group.setTimeScale(Number(button.dataset.rate))
+					})
+				})
+
+				// A newly added animation starts from this scene's current time
+				// because Tween.start() resolves its default time via the group clock.
+				addButton.addEventListener('click', () => {
+					const dot = document.createElement('div')
+					dot.className = 'spawn'
+					dot.style.background = spawnColor
+					track.appendChild(dot)
+
+					const spawned = {progress: 0}
+					new Tween(spawned, group)
+						.to({progress: 1}, 1500)
+						.easing(Easing.Quadratic.Out)
+						.onUpdate(object => {
+							dot.style.transform = `translateX(${object.progress * TRAVEL}px)`
+						})
+						.onComplete(() => dot.remove())
+						.start()
+				})
+
+				return {group, timeLabel}
+			}
+
+			const sceneA = createScene('a', 1, '#e67e22')
+			const sceneB = createScene('b', 2, '#8e44ad')
+
+			// One shared render loop; the same wall-clock frame drives both
+			// groups, and each group converts it with its own rate.
+			function animate(wallTime) {
+				requestAnimationFrame(animate)
+
+				sceneA.group.update(wallTime)
+				sceneB.group.update(wallTime)
+
+				sceneA.timeLabel.textContent = `${sceneA.group.getCurrentTime().toFixed(0)} ms`
+				sceneB.timeLabel.textContent = `${sceneB.group.getCurrentTime().toFixed(0)} ms`
+			}
+
+			requestAnimationFrame(animate)
+		</script>
+	</body>
+</html>

@@ -16,6 +16,8 @@ import Tween from './Tween'
 import VERSION from './Version'
 import {mainGroup} from './mainGroup'
 
+export type {GroupOptions} from './Group'
+
 const nextId = Sequence.nextId
 
 /**

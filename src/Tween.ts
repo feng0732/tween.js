@@ -116,7 +116,7 @@ export class Tween<T extends UnknownProps = any> {
 		return this
 	}
 
-	start(time: number = now(), overrideStartingValues = false): this {
+	start(time?: number, overrideStartingValues = false): this {
 		if (this._isPlaying) {
 			return this
 		}
@@ -144,7 +144,7 @@ export class Tween<T extends UnknownProps = any> {
 
 		this._isChainStopped = false
 
-		this._startTime = time
+		this._startTime = this._resolveClockTime(time)
 		this._startTime += this._delayTime
 
 		if (!this._propertiesAreSetUp || overrideStartingValues) {
@@ -171,6 +171,29 @@ export class Tween<T extends UnknownProps = any> {
 
 	startFromCurrentValues(time?: number): this {
 		return this.start(time, true)
+	}
+
+	/**
+	 * Resolve the timeline time to use for a start/pause/resume operation.
+	 *
+	 * An explicit `time` always wins and keeps the historical absolute-time
+	 * behavior. When no time is given and the tween belongs to a group with
+	 * an active independent clock, the group's current logical time is used,
+	 * so animations started (or paused/resumed) without an explicit timestamp
+	 * join the group's scene timeline at its current moment. Otherwise the
+	 * wall clock (`performance.now()`) is used, as before.
+	 */
+	private _resolveClockTime(time?: number): number {
+		if (time !== undefined) {
+			return time
+		}
+
+		const group = this._group
+		if (group !== undefined && group.isClockEnabled()) {
+			return group.getCurrentTime()
+		}
+
+		return now()
 	}
 
 	private _setupProperties(
@@ -298,26 +321,26 @@ export class Tween<T extends UnknownProps = any> {
 		return this
 	}
 
-	pause(time: number = now()): this {
+	pause(time?: number): this {
 		if (this._isPaused || !this._isPlaying) {
 			return this
 		}
 
 		this._isPaused = true
 
-		this._pauseStart = time
+		this._pauseStart = this._resolveClockTime(time)
 
 		return this
 	}
 
-	resume(time: number = now()): this {
+	resume(time?: number): this {
 		if (!this._isPaused || !this._isPlaying) {
 			return this
 		}
 
 		this._isPaused = false
 
-		this._startTime += time - this._pauseStart
+		this._startTime += this._resolveClockTime(time) - this._pauseStart
 
 		this._pauseStart = 0
 
@@ -447,6 +470,12 @@ export class Tween<T extends UnknownProps = any> {
 			else return false
 		}
 
+		// `end()` sets `_goToEnd` before calling update. Capture it so the
+		// terminal state is reached deterministically even when the
+		// synthesized end timestamp suffers floating-point rounding
+		// (e.g. `(startTime + duration) - startTime` with a fractional
+		// `performance.now()` anchor can land a hair below `duration`).
+		const forceEnd = this._goToEnd
 		this._goToEnd = false
 
 		if (time < this._startTime) {
@@ -475,6 +504,7 @@ export class Tween<T extends UnknownProps = any> {
 
 		const calculateElapsedPortion = () => {
 			if (this._duration === 0) return 1
+			if (forceEnd) return 1
 			if (elapsedTime > totalTime) {
 				return 1
 			}
@@ -500,7 +530,7 @@ export class Tween<T extends UnknownProps = any> {
 			this._onUpdateCallback(this._object, elapsed)
 		}
 
-		if (this._duration === 0 || elapsedTime >= this._duration) {
+		if (this._duration === 0 || forceEnd || elapsedTime >= this._duration) {
 			if (this._repeat > 0) {
 				const completeCount = Math.min(Math.trunc((elapsedTime - this._duration) / durationAndDelay) + 1, this._repeat)
 				if (isFinite(this._repeat)) {

@@ -292,6 +292,58 @@ TWEEN.removeAll() // 只移除tweenC
 
 这样，每个组件都可以处理创建、更新和销毁自己的补间集。
 
+### 独立逻辑时钟与播放倍率
+
+每个 `Group` 都可以拥有一个独立的逻辑时钟。当多个场景共享同一个
+`requestAnimationFrame` 渲染循环、但需要以不同播放倍率推进时，这非常有用：
+把同一个墙钟帧时间戳传给每个组，每个组都会用自己的倍率乘以墙钟增量来推进
+各自的逻辑时钟。
+
+默认情况下，组保持历史行为：`group.update(time)` 的 `time` 参数会作为绝对
+时间线时间戳直接传给组内补间。调用 `group.setTimeScale(倍率)`（或直接赋值
+`group.timeScale = 倍率`）后，组即进入时钟模式：此后
+`group.update(wallTime)` 会把 `(wallTime - 上一帧墙钟时间) * 倍率` 累加到
+组的逻辑时间上，并使用该逻辑时间（而不是原始墙钟时间）更新补间。
+
+- 倍率为 `1`（默认）时按真实时间推进；`2` 表示两倍速；`0` 会冻结整个场景。
+- 逻辑时间是持续累加的，而不是用墙钟时间和倍率重新计算的。因此在帧间中途
+  改速不会重置时钟，正在运行的补间位置保持连续；只有后续帧的增量使用新倍率。
+- 属于已启用时钟的组、且未显式传入开始时间的补间，会锚定在该组当前的逻辑
+  时刻，因此循环开始后才新加入的动画也会从所属场景的当前时刻起步。
+
+```js
+const sceneA = new TWEEN.Group()
+const sceneB = new TWEEN.Group()
+sceneA.setTimeScale(1) // 正常速度
+sceneB.setTimeScale(2) // 两倍速度
+
+const tweenA = new TWEEN.Tween(objectA).to({x: 100}, 1000)
+sceneA.add(tweenA)
+tweenA.start()
+
+const tweenB = new TWEEN.Tween(objectB).to({x: 100}, 1000)
+sceneB.add(tweenB)
+tweenB.start()
+
+function animate(wallTime) {
+	requestAnimationFrame(animate)
+	// 同一个墙钟帧驱动两个场景，各自使用独立时钟。
+	sceneA.update(wallTime)
+	sceneB.update(wallTime)
+}
+requestAnimationFrame(animate)
+
+// 随时可以修改某个场景的速度，动画位置保持连续。
+sceneB.setTimeScale(0.5)
+```
+
+当前逻辑时间可通过 `group.getCurrentTime()`（别名 `group.getTime()`）读取；
+倍率也可以通过 `speed`、`rate`、`playbackRate` 这组别名读写，例如
+`group.setSpeed(2)`、`group.setRate(0.5)` 或 `group.playbackRate = 1`。
+也可以在构造时通过 `new TWEEN.Group({timeScale: 2, currentTime: 0})`
+配置时钟，并用 `group.resetClock(time?)` 重置。全局 `TWEEN` 组仍保持传统的
+绝对时间行为，除非你显式调用 `TWEEN.setTimeScale(...)`。
+
 ## 改变缓动功能（别名：让它弹）
 
 Tween.js 将以线性方式执行值之间的插值（即缓动），因此变化将与经过的时间成正比。 这是可以预见的，但在视觉上也很无趣。 不用担心——可以使用缓动方法轻松更改此行为。 例如：

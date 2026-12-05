@@ -86,8 +86,10 @@ declare class Tween<T extends UnknownProps = any> {
     private _object;
     private _group?;
     /**
-     * @param object - The object whose properties this Tween will animate.
-     * @param group - The object whose properties this Tween will animate.
+     * @param object - The object whose properties this Tween will animate,
+     * or a resolver function returning that object on every update (a
+     * dynamic target that may be replaced by other systems while playing).
+     * @param group - The group this Tween belongs to.
      */
     constructor(object: T, group?: Group);
     /**
@@ -97,6 +99,26 @@ declare class Tween<T extends UnknownProps = any> {
      * will be removed in the future.
      */
     constructor(object: T, group: true);
+    /**
+     * Create a tween whose target is resolved dynamically on every update.
+     * When the resolver starts returning a different object (for example
+     * because a scene system replaced the followed entity), the playing
+     * tween keeps its progress and group membership and writes to, and emits
+     * callbacks with, the newly resolved object.
+     */
+    constructor(resolver: () => T, group?: Group);
+    /**
+     * @deprecated The group parameter is now deprecated; see the static
+     * target overload for details.
+     */
+    constructor(resolver: () => T, group: true);
+    /**
+     * Resolve the object this tween currently animates. A plain object is
+     * returned as-is (the static-target lifecycle), while a resolver function
+     * is invoked so that a target replaced by another system is picked up on
+     * every update and callback.
+     */
+    private _resolveObject;
     getId(): number;
     isPlaying(): boolean;
     isPaused(): boolean;
@@ -126,6 +148,19 @@ declare class Tween<T extends UnknownProps = any> {
      * Removes the tween from whichever group it is in.
      */
     remove(): this;
+    /**
+     * Replace the object this tween animates. Pass a plain object to bind the
+     * tween to that static target, or pass a resolver function `() => target`
+     * which is evaluated on every update and callback. This is the supported
+     * way for another system to replace the target of a playing tween: the
+     * tween keeps its progress, identity, group membership and callbacks, and
+     * all subsequent writes and callback arguments resolve to the new target.
+     */
+    target(object: T): this;
+    /**
+     * Bind the tween to a dynamic target resolved on every update.
+     */
+    target(resolver: () => T): this;
     delay(amount?: number): this;
     repeat(times?: number): this;
     repeatDelay(amount?: number): this;

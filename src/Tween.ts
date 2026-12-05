@@ -17,6 +17,16 @@ import type {EasingFunction} from './Easing'
 import type {InterpolationFunction} from './Interpolation'
 import type Group from './Group'
 
+/**
+ * A tween target is either the object whose properties are animated (the
+ * classic static target), or a resolver function that returns the current
+ * target on every resolution. Resolvers allow a tween to keep following a
+ * scene object that other systems move or replace while the tween is
+ * playing; the same tween, its group membership and its callbacks then all
+ * operate on the newly resolved object.
+ */
+export type TweenTarget<T> = T | (() => T)
+
 export class Tween<T extends UnknownProps = any> {
 	static autoStartOnUpdate = false
 
@@ -50,12 +60,14 @@ export class Tween<T extends UnknownProps = any> {
 	private _id = Sequence.nextId()
 	private _isChainStopped = false
 	private _propertiesAreSetUp = false
-	private _object: T
+	private _object: TweenTarget<T>
 	private _group?: Group
 
 	/**
-	 * @param object - The object whose properties this Tween will animate.
-	 * @param group - The object whose properties this Tween will animate.
+	 * @param object - The object whose properties this Tween will animate,
+	 * or a resolver function returning that object on every update (a
+	 * dynamic target that may be replaced by other systems while playing).
+	 * @param group - The group this Tween belongs to.
 	 */
 	constructor(object: T, group?: Group)
 	/**
@@ -65,7 +77,20 @@ export class Tween<T extends UnknownProps = any> {
 	 * will be removed in the future.
 	 */
 	constructor(object: T, group: true)
-	constructor(object: T, group?: Group | true) {
+	/**
+	 * Create a tween whose target is resolved dynamically on every update.
+	 * When the resolver starts returning a different object (for example
+	 * because a scene system replaced the followed entity), the playing
+	 * tween keeps its progress and group membership and writes to, and emits
+	 * callbacks with, the newly resolved object.
+	 */
+	constructor(resolver: () => T, group?: Group)
+	/**
+	 * @deprecated The group parameter is now deprecated; see the static
+	 * target overload for details.
+	 */
+	constructor(resolver: () => T, group: true)
+	constructor(object: TweenTarget<T>, group?: Group | true) {
 		this._object = object
 
 		if (typeof group === 'object') {
@@ -77,6 +102,17 @@ export class Tween<T extends UnknownProps = any> {
 			this._group = mainGroup
 			mainGroup.add(this)
 		}
+	}
+
+	/**
+	 * Resolve the object this tween currently animates. A plain object is
+	 * returned as-is (the static-target lifecycle), while a resolver function
+	 * is invoked so that a target replaced by another system is picked up on
+	 * every update and callback.
+	 */
+	private _resolveObject(): T {
+		const object = this._object
+		return typeof object === 'function' ? (object as () => T)() : (object as T)
 	}
 
 	getId(): number {
@@ -158,7 +194,7 @@ export class Tween<T extends UnknownProps = any> {
 			}
 
 			this._setupProperties(
-				this._object,
+				this._resolveObject(),
 				this._valuesStart,
 				this._valuesEnd,
 				this._valuesStartRepeat,
@@ -286,7 +322,7 @@ export class Tween<T extends UnknownProps = any> {
 		this._isPaused = false
 
 		if (this._onStopCallback) {
-			this._onStopCallback(this._object)
+			this._onStopCallback(this._resolveObject())
 		}
 
 		return this
@@ -356,6 +392,24 @@ export class Tween<T extends UnknownProps = any> {
 	 */
 	remove() {
 		this._group?.remove(this)
+		return this
+	}
+
+	/**
+	 * Replace the object this tween animates. Pass a plain object to bind the
+	 * tween to that static target, or pass a resolver function `() => target`
+	 * which is evaluated on every update and callback. This is the supported
+	 * way for another system to replace the target of a playing tween: the
+	 * tween keeps its progress, identity, group membership and callbacks, and
+	 * all subsequent writes and callback arguments resolve to the new target.
+	 */
+	target(object: T): this
+	/**
+	 * Bind the tween to a dynamic target resolved on every update.
+	 */
+	target(resolver: () => T): this
+	target(target: TweenTarget<T>): this {
+		this._object = target
 		return this
 	}
 
@@ -453,9 +507,14 @@ export class Tween<T extends UnknownProps = any> {
 			return true
 		}
 
+		// Resolve the current target once per update so that property writes
+		// and every callback of this frame consistently use the same object,
+		// even when a dynamic target was replaced mid-playback.
+		const object = this._resolveObject()
+
 		if (this._onStartCallbackFired === false) {
 			if (this._onStartCallback) {
-				this._onStartCallback(this._object)
+				this._onStartCallback(object)
 			}
 
 			this._onStartCallbackFired = true
@@ -463,7 +522,7 @@ export class Tween<T extends UnknownProps = any> {
 
 		if (this._onEveryStartCallbackFired === false) {
 			if (this._onEveryStartCallback) {
-				this._onEveryStartCallback(this._object)
+				this._onEveryStartCallback(object)
 			}
 
 			this._onEveryStartCallbackFired = true
@@ -494,10 +553,10 @@ export class Tween<T extends UnknownProps = any> {
 		const value = this._easingFunction(elapsed)
 
 		// properties transformations
-		this._updateProperties(this._object, this._valuesStart, this._valuesEnd, value)
+		this._updateProperties(object, this._valuesStart, this._valuesEnd, value)
 
 		if (this._onUpdateCallback) {
-			this._onUpdateCallback(this._object, elapsed)
+			this._onUpdateCallback(object, elapsed)
 		}
 
 		if (this._duration === 0 || elapsedTime >= this._duration) {
@@ -530,7 +589,7 @@ export class Tween<T extends UnknownProps = any> {
 				this._startTime += durationAndDelay * completeCount
 
 				if (this._onRepeatCallback) {
-					this._onRepeatCallback(this._object)
+					this._onRepeatCallback(object)
 				}
 
 				this._onEveryStartCallbackFired = false
@@ -538,7 +597,7 @@ export class Tween<T extends UnknownProps = any> {
 				return true
 			} else {
 				if (this._onCompleteCallback) {
-					this._onCompleteCallback(this._object)
+					this._onCompleteCallback(object)
 				}
 
 				for (let i = 0, numChainedTweens = this._chainedTweens.length; i < numChainedTweens; i++) {

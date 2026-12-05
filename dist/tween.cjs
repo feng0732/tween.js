@@ -441,6 +441,16 @@ var Tween = /** @class */ (function () {
             mainGroup.add(this);
         }
     }
+    /**
+     * Resolve the object this tween currently animates. A plain object is
+     * returned as-is (the static-target lifecycle), while a resolver function
+     * is invoked so that a target replaced by another system is picked up on
+     * every update and callback.
+     */
+    Tween.prototype._resolveObject = function () {
+        var object = this._object;
+        return typeof object === 'function' ? object() : object;
+    };
     Tween.prototype.getId = function () {
         return this._id;
     };
@@ -504,7 +514,7 @@ var Tween = /** @class */ (function () {
                     tmp[prop] = this._valuesEnd[prop];
                 this._valuesEnd = tmp;
             }
-            this._setupProperties(this._object, this._valuesStart, this._valuesEnd, this._valuesStartRepeat, overrideStartingValues);
+            this._setupProperties(this._resolveObject(), this._valuesStart, this._valuesEnd, this._valuesStartRepeat, overrideStartingValues);
         }
         return this;
     };
@@ -597,7 +607,7 @@ var Tween = /** @class */ (function () {
         this._isPlaying = false;
         this._isPaused = false;
         if (this._onStopCallback) {
-            this._onStopCallback(this._object);
+            this._onStopCallback(this._resolveObject());
         }
         return this;
     };
@@ -645,6 +655,10 @@ var Tween = /** @class */ (function () {
     Tween.prototype.remove = function () {
         var _a;
         (_a = this._group) === null || _a === void 0 ? void 0 : _a.remove(this);
+        return this;
+    };
+    Tween.prototype.target = function (target) {
+        this._object = target;
         return this;
     };
     Tween.prototype.delay = function (amount) {
@@ -737,15 +751,19 @@ var Tween = /** @class */ (function () {
         if (time < this._startTime) {
             return true;
         }
+        // Resolve the current target once per update so that property writes
+        // and every callback of this frame consistently use the same object,
+        // even when a dynamic target was replaced mid-playback.
+        var object = this._resolveObject();
         if (this._onStartCallbackFired === false) {
             if (this._onStartCallback) {
-                this._onStartCallback(this._object);
+                this._onStartCallback(object);
             }
             this._onStartCallbackFired = true;
         }
         if (this._onEveryStartCallbackFired === false) {
             if (this._onEveryStartCallback) {
-                this._onEveryStartCallback(this._object);
+                this._onEveryStartCallback(object);
             }
             this._onEveryStartCallbackFired = true;
         }
@@ -771,9 +789,9 @@ var Tween = /** @class */ (function () {
         var elapsed = calculateElapsedPortion();
         var value = this._easingFunction(elapsed);
         // properties transformations
-        this._updateProperties(this._object, this._valuesStart, this._valuesEnd, value);
+        this._updateProperties(object, this._valuesStart, this._valuesEnd, value);
         if (this._onUpdateCallback) {
-            this._onUpdateCallback(this._object, elapsed);
+            this._onUpdateCallback(object, elapsed);
         }
         if (this._duration === 0 || elapsedTime >= this._duration) {
             if (this._repeat > 0) {
@@ -799,14 +817,14 @@ var Tween = /** @class */ (function () {
                 }
                 this._startTime += durationAndDelay * completeCount;
                 if (this._onRepeatCallback) {
-                    this._onRepeatCallback(this._object);
+                    this._onRepeatCallback(object);
                 }
                 this._onEveryStartCallbackFired = false;
                 return true;
             }
             else {
                 if (this._onCompleteCallback) {
-                    this._onCompleteCallback(this._object);
+                    this._onCompleteCallback(object);
                 }
                 for (var i = 0, numChainedTweens = this._chainedTweens.length; i < numChainedTweens; i++) {
                     // Make the chained tweens start exactly at the time they should,

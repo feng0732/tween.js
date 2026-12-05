@@ -2,6 +2,55 @@ import {tickTime, patchPerformanceNow, restorePerformanceNow} from './test-perfo
 import * as TWEEN from './Index'
 import type {EasingFunctionGroup} from './Easing'
 
+// ---------------------------------------------------------------------------
+// Fixtures for the dynamic-target / nested-interpolation / lifecycle tests.
+//
+// The scenario: a scene owns nested entities (`transform.position`). Other
+// systems move those deepest nested values while an annotation follows the
+// entity, and may replace the whole entity mid-playback. The tests below pin
+// down the three target-binding modes and the lifecycle guarantees around
+// them:
+//
+//   1. dynamic target  - a resolver or a forwarding view resolves the current
+//      object on every update, so moves and replacements are followed by the
+//      same tween instance, its group and its callbacks.
+//   2. start snapshot  - the default `.dynamic(false)` clones the end-value
+//      tree at start(); later external mutations or replacements are ignored.
+//   3. static target   - the plain object passed to the constructor is bound
+//      for the tween's whole life; the legacy lifecycle is unchanged.
+// ---------------------------------------------------------------------------
+
+type NestedPoint = {
+	x: number
+	y: number
+}
+
+type NestedTransform = {
+	position: NestedPoint
+}
+
+type NestedEntity = {
+	transform: NestedTransform
+}
+
+function createNestedEntity(x: number, y: number): NestedEntity {
+	return {transform: {position: {x, y}}}
+}
+
+/**
+ * A stable, enumerable-shaped view over a replaceable current entity. The
+ * `transform` accessor forwards to whichever entity the ref points at, so a
+ * dynamic `.to(view)` source traverses the live nested tree on every update
+ * and keeps reading the replacement entity after `ref.current` is swapped.
+ */
+function createEntityView(ref: {current: NestedEntity}): Record<string, unknown> {
+	return {
+		get transform(): NestedTransform {
+			return ref.current.transform
+		},
+	}
+}
+
 export const tests = {
 	hello(test: Test): void {
 		test.ok(TWEEN !== null)
@@ -1497,7 +1546,10 @@ export const tests = {
 
 		const tween1 = new TWEEN.Tween(object1).to(target1, 1000)
 
-		tween1.start()
+		// Use an integer start time so `end()` computes an exact end boundary
+		// (a fractional performance.now() start can make `(start + duration)
+		// - start` round just below `duration` and skip completion once).
+		tween1.start(0)
 		tween1.end()
 
 		test.equal(object1.x, 50)
@@ -1527,7 +1579,9 @@ export const tests = {
 			test.ok(true)
 		})
 
-		tween1.start()
+		// Explicit integer start keeps the `end()` boundary exact (see the
+		// "end sets the final values" test for the floating-point rationale).
+		tween1.start(0)
 		tween1.end()
 
 		test.done()
@@ -2739,6 +2793,473 @@ export const tests = {
 		tick(20000)
 
 		restorePerformanceNow()
+
+		test.done()
+	},
+
+	// -----------------------------------------------------------------------
+	// Dynamic target resolution across nested interpolation and the animation
+	// lifecycle. All timestamps are explicit integers so these cases are
+	// deterministic and independent of the real clock.
+	// -----------------------------------------------------------------------
+
+	'Dynamic targets: deep nested end values are read live while the scene moves'(test: Test): void {
+		const group = new TWEEN.Group()
+		const scene = createNestedEntity(0, 0)
+		const label = createNestedEntity(0, 0)
+
+		const follow = new TWEEN.Tween<NestedEntity>(label, group)
+		follow.to(scene, 1000).dynamic(true)
+
+		let updateCount = 0
+		let completeCount = 0
+		let completeArg: NestedEntity | null = null
+		follow.onUpdate(() => {
+			updateCount += 1
+		})
+		follow.onComplete(object => {
+			completeCount += 1
+			completeArg = object
+		})
+
+		follow.start(0)
+
+		// At 25% the scene has not moved yet; both the start snapshot and the
+		// live nested end values are (0, 0).
+		group.update(250)
+		test.equal(label.transform.position.x, 0)
+		test.equal(label.transform.position.y, 0)
+
+		// Another system moves the scene object's deepest nested values.
+		scene.transform.position.x = 100
+		scene.transform.position.y = 200
+
+		group.update(500)
+		// k = 0.5: start snapshot (0, 0), live end (100, 200).
+		test.equal(label.transform.position.x, 50, 'nested x keeps reading the live scene value')
+		test.equal(label.transform.position.y, 100, 'nested y keeps reading the live scene value')
+
+		// The scene moves again before the next frame.
+		scene.transform.position.x = 300
+		scene.transform.position.y = 600
+
+		group.update(750)
+		test.equal(label.transform.position.x, 225, 'deeply nested x tracks the latest move')
+		test.equal(label.transform.position.y, 450, 'deeply nested y tracks the latest move')
+
+		group.update(1000)
+		test.equal(label.transform.position.x, 300)
+		test.equal(label.transform.position.y, 600)
+		test.deepEqual(label.transform.position, scene.transform.position)
+
+		test.equal(updateCount, 4, 'onUpdate fires once per driven frame')
+		test.equal(completeCount, 1, 'onComplete fires exactly once')
+		test.equal(completeArg, label, 'the completion callback receives the annotation object')
+		test.equal(follow.isPlaying(), false)
+		test.equal(group.getAll().length, 1, 'the tween stays in its group after completion (preserve lifecycle)')
+		test.ok(group.getAll().indexOf(follow) !== -1)
+
+		test.done()
+	},
+
+	'Dynamic targets: replacing the followed scene entity through a resolving view keeps one tween, group and callback chain'(
+		test: Test,
+	): void {
+		const group = new TWEEN.Group()
+		const rabbitA = createNestedEntity(0, 0)
+		const rabbitB = createNestedEntity(400, 800)
+		const label = createNestedEntity(0, 0)
+		const sceneRef: {current: NestedEntity} = {current: rabbitA}
+		const sceneView = createEntityView(sceneRef)
+
+		const t = new TWEEN.Tween<NestedEntity>(label, group)
+		t.to(sceneView, 1000).dynamic(true)
+
+		const updateObjects: NestedEntity[] = []
+		let completeCount = 0
+		let completeArg: NestedEntity | null = null
+		t.onUpdate(object => {
+			updateObjects.push(object)
+		})
+		t.onComplete(object => {
+			completeCount += 1
+			completeArg = object
+		})
+
+		t.start(0)
+		const id = t.getId()
+
+		group.update(250)
+		test.equal(label.transform.position.x, 0)
+
+		// External systems move entity A, then replace the whole entity with B.
+		rabbitA.transform.position.x = 100
+		rabbitA.transform.position.y = 200
+
+		group.update(500)
+		test.equal(label.transform.position.x, 50)
+		test.equal(label.transform.position.y, 100)
+
+		sceneRef.current = rabbitB
+
+		// The playing animation, its id and its group membership are unchanged.
+		test.equal(t.getId(), id)
+		test.equal(t.isPlaying(), true)
+		test.equal(group.getAll().length, 1)
+		test.ok(group.getAll().indexOf(t) !== -1, 'the same tween remains owned by the group after replacement')
+
+		group.update(750)
+		// k = 0.75 against replacement B's current nested leaves (400, 800),
+		// while the timeline still uses the original start snapshot (0, 0).
+		test.equal(label.transform.position.x, 300, 'writes continue using the replacement target nested values')
+		test.equal(label.transform.position.y, 600)
+		// Entity A is no longer the source but keeps its externally set values.
+		test.equal(rabbitA.transform.position.x, 100)
+
+		group.update(1000)
+		test.equal(label.transform.position.x, 400)
+		test.equal(label.transform.position.y, 800)
+		test.deepEqual(label.transform.position, rabbitB.transform.position)
+
+		test.equal(completeCount, 1)
+		test.equal(completeArg, label)
+		test.equal(updateObjects.length, 4)
+		test.ok(
+			updateObjects.every(object => object === label),
+			'every update callback saw the same annotation object',
+		)
+		test.equal(t.isPlaying(), false)
+		test.ok(group.getAll().indexOf(t) !== -1, 'completed dynamic tween is preserved in its group')
+
+		test.done()
+	},
+
+	'Dynamic targets: a resolver target follows a replaced object across updates, group membership and onComplete identity'(
+		test: Test,
+	): void {
+		const group = new TWEEN.Group()
+		const labelA = createNestedEntity(0, 0)
+		const labelB = createNestedEntity(1000, 2000)
+		let current: NestedEntity = labelA
+
+		// The tween resolves its animated object on every use.
+		const t = new TWEEN.Tween<NestedEntity>(() => current, group)
+		t.to({transform: {position: {x: 100, y: 200}}}, 1000)
+
+		const startObjects: NestedEntity[] = []
+		const updateObjects: NestedEntity[] = []
+		let startCount = 0
+		let completeCount = 0
+		let completeObject: NestedEntity | null = null
+
+		t.onStart(object => {
+			startCount += 1
+			startObjects.push(object)
+		})
+		t.onUpdate(object => {
+			updateObjects.push(object)
+		})
+		t.onComplete(object => {
+			completeCount += 1
+			completeObject = object
+		})
+
+		t.start(0)
+		test.equal(startCount, 0, 'onStart fires on the first update, not on start()')
+
+		group.update(250)
+		test.equal(startCount, 1)
+		test.equal(startObjects[0], labelA, 'onStart receives the initially resolved object')
+		test.equal(labelA.transform.position.x, 25)
+		test.equal(labelA.transform.position.y, 50)
+
+		// The owning system replaces the animated object while the tween plays.
+		current = labelB
+
+		test.equal(t.isPlaying(), true)
+		test.equal(group.getAll().length, 1)
+		test.ok(group.getAll().indexOf(t) !== -1, 'the resolver tween stays in its group through replacement')
+
+		group.update(500)
+		// The interpolation timeline continues from the start snapshot (0, 0);
+		// writes now land on the replacement object B.
+		test.equal(labelB.transform.position.x, 50)
+		test.equal(labelB.transform.position.y, 100)
+		// A received its last write at k = 0.25 and is untouched afterwards.
+		test.equal(labelA.transform.position.x, 25)
+		test.equal(labelA.transform.position.y, 50)
+		test.equal(updateObjects[0], labelA)
+		test.equal(updateObjects[1], labelB, 'onUpdate switches to the resolved replacement object')
+
+		group.update(750)
+		test.equal(labelB.transform.position.x, 75)
+		test.equal(labelB.transform.position.y, 150)
+
+		group.update(1000)
+		test.equal(labelB.transform.position.x, 100)
+		test.equal(labelB.transform.position.y, 200)
+		test.equal(completeCount, 1, 'completion fires once for the whole replaced-target animation')
+		test.equal(completeObject, labelB, 'onComplete is consistent with the current replacement object')
+		test.equal(t.isPlaying(), false)
+		test.equal(group.getAll().length, 1)
+		test.equal(group.getAll()[0].getId(), t.getId(), 'the group still owns the same tween instance')
+
+		test.done()
+	},
+
+	'Dynamic targets: tween.target() rebinds a playing tween to a replacement object'(test: Test): void {
+		const first = createNestedEntity(0, 0)
+		const second = createNestedEntity(5000, 5000)
+
+		let completeCount = 0
+		let completeObject: NestedEntity | null = null
+		const t = new TWEEN.Tween<NestedEntity>(first)
+		t.to({transform: {position: {x: 100, y: 200}}}, 1000)
+		t.onComplete(object => {
+			completeCount += 1
+			completeObject = object
+		})
+
+		t.start(0)
+		t.update(300)
+		test.equal(first.transform.position.x, 30)
+		test.equal(first.transform.position.y, 60)
+
+		// Rebind the playing tween to a brand-new target object.
+		test.equal(t.target(second), t, 'target() returns the tween for chaining')
+		test.equal(t.isPlaying(), true)
+
+		t.update(600)
+		// Same timeline/start snapshot, but writes now target `second`.
+		test.equal(second.transform.position.x, 60)
+		test.equal(second.transform.position.y, 120)
+		test.equal(first.transform.position.x, 30, 'the old target stops receiving writes after rebind')
+
+		t.update(1000)
+		test.equal(second.transform.position.x, 100)
+		test.equal(second.transform.position.y, 200)
+		test.equal(completeCount, 1)
+		test.equal(completeObject, second, 'the completion callback uses the rebound object')
+		test.equal(t.isPlaying(), false)
+
+		test.done()
+	},
+
+	'Dynamic targets: stop() and end() callbacks resolve the current replacement object'(test: Test): void {
+		const group = new TWEEN.Group()
+		const stoppedA = createNestedEntity(0, 0)
+		const stoppedB = createNestedEntity(0, 0)
+		let stoppedCurrent: NestedEntity = stoppedA
+
+		const stopObjects: NestedEntity[] = []
+		const stopTween = new TWEEN.Tween<NestedEntity>(() => stoppedCurrent, group)
+		stopTween.to({transform: {position: {x: 100, y: 100}}}, 1000)
+		stopTween.onStop(object => {
+			stopObjects.push(object)
+		})
+
+		stopTween.start(0)
+		group.update(400)
+		test.equal(stoppedA.transform.position.x, 40)
+
+		stoppedCurrent = stoppedB
+		stopTween.stop()
+
+		test.equal(stopObjects.length, 1)
+		test.equal(stopObjects[0], stoppedB, 'onStop receives the currently resolved replacement object')
+		test.equal(stopTween.isPlaying(), false)
+		test.equal(group.getAll().length, 1, 'stop() does not remove the tween from its group')
+
+		// `end()` on a resolver-backed tween also completes against the new object.
+		const endedA = createNestedEntity(0, 0)
+		const endedB = createNestedEntity(0, 0)
+		let endedCurrent: NestedEntity = endedA
+		const completeObjects: NestedEntity[] = []
+
+		const endTween = new TWEEN.Tween<NestedEntity>(() => endedCurrent)
+		endTween.to({transform: {position: {x: 10, y: 20}}}, 1000)
+		endTween.onComplete(object => {
+			completeObjects.push(object)
+		})
+
+		endTween.start(0)
+		endTween.update(300)
+		test.equal(endedA.transform.position.x, 3)
+		test.equal(endedA.transform.position.y, 6)
+
+		endedCurrent = endedB
+		endTween.end()
+
+		test.equal(completeObjects.length, 1)
+		test.equal(completeObjects[0], endedB, 'end() -> onComplete resolves the replacement object')
+		test.equal(endedB.transform.position.x, 10)
+		test.equal(endedB.transform.position.y, 20)
+		test.equal(endTween.isPlaying(), false)
+
+		test.done()
+	},
+
+	'Target modes: dynamic vs startup snapshot vs static keep distinct nested interpolation behavior'(test: Test): void {
+		// The shared moving scene target starts with non-zero nested values so
+		// the startup snapshot mode has a real destination captured at start.
+		const scene = createNestedEntity(100, 200)
+
+		// Mode 1: dynamic END target - reads the scene's current nested values.
+		const dynamicLabel = createNestedEntity(0, 0)
+		const dynamicTween = new TWEEN.Tween<NestedEntity>(dynamicLabel)
+		dynamicTween.to(scene, 1000).dynamic(true)
+
+		// Mode 2: startup snapshot - default dynamic:false clones the end tree.
+		const snapshotLabel = createNestedEntity(0, 0)
+		const snapshotTween = new TWEEN.Tween<NestedEntity>(snapshotLabel)
+		snapshotTween.to(scene, 1000)
+
+		// Mode 3: static target - the constructor object is bound for life and
+		// the end values are a plain literal tree.
+		const staticLabel = createNestedEntity(0, 0)
+		const staticTween = new TWEEN.Tween<NestedEntity>(staticLabel)
+		staticTween.to({transform: {position: {x: 100, y: 200}}}, 1000)
+
+		const staticCompleteArgs: NestedEntity[] = []
+		staticTween.onComplete(object => {
+			staticCompleteArgs.push(object)
+		})
+
+		dynamicTween.start(0)
+		snapshotTween.start(0)
+		staticTween.start(0)
+
+		// t = 250, k = 0.25; the scene still holds its start values (100, 200).
+		dynamicTween.update(250)
+		snapshotTween.update(250)
+		staticTween.update(250)
+		test.deepEqual(dynamicLabel.transform.position, {x: 25, y: 50})
+		test.deepEqual(snapshotLabel.transform.position, {x: 25, y: 50})
+		test.deepEqual(staticLabel.transform.position, {x: 25, y: 50})
+
+		// Other systems move the scene far away...
+		scene.transform.position.x = 1000
+		scene.transform.position.y = 2000
+
+		// t = 500, k = 0.5.
+		dynamicTween.update(500)
+		snapshotTween.update(500)
+		staticTween.update(500)
+		test.deepEqual(dynamicLabel.transform.position, {x: 500, y: 1000}, 'dynamic tracks the moved nested values')
+		test.deepEqual(snapshotLabel.transform.position, {x: 50, y: 100}, 'startup snapshot ignores later moves')
+		test.deepEqual(staticLabel.transform.position, {x: 50, y: 100})
+
+		// ...and then replace the scene's deepest nested object outright.
+		scene.transform.position = {x: -50, y: -50}
+
+		// t = 750, k = 0.75.
+		dynamicTween.update(750)
+		snapshotTween.update(750)
+		staticTween.update(750)
+		test.deepEqual(dynamicLabel.transform.position, {x: -37.5, y: -37.5}, 'dynamic follows a replaced nested object')
+		test.deepEqual(
+			snapshotLabel.transform.position,
+			{x: 75, y: 150},
+			'snapshot keeps interpolating its captured values',
+		)
+		test.deepEqual(staticLabel.transform.position, {x: 75, y: 150})
+
+		// t = 1000: completion.
+		dynamicTween.update(1000)
+		snapshotTween.update(1000)
+		staticTween.update(1000)
+		test.deepEqual(dynamicLabel.transform.position, {x: -50, y: -50}, 'dynamic ends at the current scene nested values')
+		test.deepEqual(
+			snapshotLabel.transform.position,
+			{x: 100, y: 200},
+			'snapshot ends at the start-time captured values',
+		)
+		test.deepEqual(staticLabel.transform.position, {x: 100, y: 200})
+
+		test.equal(staticCompleteArgs.length, 1)
+		test.equal(staticCompleteArgs[0], staticLabel, 'static completion callback receives the original bound object')
+		test.equal(dynamicTween.isPlaying(), false)
+		test.equal(snapshotTween.isPlaying(), false)
+		test.equal(staticTween.isPlaying(), false)
+
+		// The tweens only ever wrote their own label objects; the scene source
+		// keeps the last externally assigned nested values.
+		test.deepEqual(scene.transform.position, {x: -50, y: -50})
+
+		test.done()
+	},
+
+	'Static targets: the legacy object identity, group membership and callback lifecycle are preserved'(
+		test: Test,
+	): void {
+		const group = new TWEEN.Group()
+		const target = createNestedEntity(0, 0)
+		const events: string[] = []
+
+		const t = new TWEEN.Tween<NestedEntity>(target, group)
+		t.to({transform: {position: {x: 100, y: 100}}}, 1000)
+		t.onStart(object => {
+			events.push('start')
+			test.equal(object, target, 'onStart receives the static target')
+		})
+		t.onUpdate(object => {
+			test.equal(object, target, 'every onUpdate receives the same static target')
+		})
+		t.onComplete(object => {
+			events.push('complete')
+			test.equal(object, target, 'onComplete receives the original static target')
+		})
+
+		t.start(0)
+		test.equal(group.getAll().length, 1)
+		test.equal(group.getAll()[0], t)
+
+		group.update(400)
+		test.equal(target.transform.position.x, 40)
+		test.equal(target.transform.position.y, 40)
+
+		group.update(1000)
+		test.deepEqual(events, ['start', 'complete'])
+		test.equal(target.transform.position.x, 100)
+		test.equal(t.isPlaying(), false)
+
+		// Default group updates preserve finished tweens (the old lifecycle).
+		test.equal(group.getAll().length, 1)
+		test.ok(group.getAll().indexOf(t) !== -1)
+
+		// remove() detaches the tween from its group without touching state.
+		t.remove()
+		test.equal(group.getAll().length, 0)
+		test.equal(t.isPlaying(), false)
+
+		test.done()
+	},
+
+	'Dynamic targets: the resolver is evaluated per update and target() switches binding mode'(test: Test): void {
+		const first = createNestedEntity(0, 0)
+		const second = createNestedEntity(0, 0)
+
+		const t = new TWEEN.Tween<NestedEntity>(first)
+		test.equal(t.target(second), t, 'target() returns the same tween for chaining')
+		t.to({transform: {position: {x: 10, y: 20}}}, 100)
+
+		t.start(0)
+		t.update(50)
+		test.equal(second.transform.position.x, 5)
+		test.equal(second.transform.position.y, 10)
+		test.equal(first.transform.position.x, 0, 'the constructor target is not written after target() rebind')
+
+		let resolverCalls = 0
+		t.target(() => {
+			resolverCalls += 1
+			return second
+		})
+
+		t.update(100)
+		test.equal(second.transform.position.x, 10)
+		test.equal(second.transform.position.y, 20)
+		test.ok(resolverCalls >= 1, 'the resolver is evaluated while updating the rebound tween')
+		test.equal(t.isPlaying(), false)
 
 		test.done()
 	},

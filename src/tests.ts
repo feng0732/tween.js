@@ -2566,6 +2566,391 @@ export const tests = {
 		test.done()
 	},
 
+	'Test TWEEN.Tween.pause() and resume() across the initial delay'(test: Test): void {
+		const obj = {x: 0}
+		const events: string[] = []
+		const t = new TWEEN.Tween(obj).to({x: 100}, 1000).delay(500)
+
+		t.onStart(() => {
+			events.push('start')
+			test.equal(obj.x, 0, 'onStart fires with the starting value still in place')
+		})
+		t.onEveryStart(() => {
+			events.push('everyStart')
+		})
+		t.onUpdate((_object, elapsed) => {
+			events.push(`update:${elapsed}`)
+		})
+		t.onComplete(() => {
+			events.push('complete')
+		})
+
+		t.start(0)
+
+		// The delay window is [0, 500). Pause halfway through it, before the
+		// tween has ever produced a value.
+		test.equal(t.update(100), true)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, [])
+
+		t.pause(100)
+		test.equal(t.isPaused(), true)
+
+		// Caller time keeps advancing while paused; nothing may happen.
+		test.equal(t.update(400), true)
+		test.equal(t.update(900), true)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, [], 'no start event and no property update while paused inside the delay')
+		test.equal(t.isPlaying(), true)
+
+		t.resume(900)
+		test.equal(t.isPaused(), false)
+
+		// The 800ms pause shifts the delayed start from 500 to 1300, leaving
+		// the same 400ms of waiting after the resume instant. One millisecond
+		// before that the tween must still be waiting.
+		test.equal(t.update(1299), true)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, [], 'the remaining delay is preserved after resume')
+
+		// The first update after resume lands exactly on the delayed start.
+		test.equal(t.update(1300), true)
+		test.equal(obj.x, 0, 'the first interpolation of the resumed tween is at its start value')
+		test.deepEqual(
+			events,
+			['start', 'everyStart', 'update:0'],
+			'the start lifecycle fires once, in order, at the delayed start',
+		)
+
+		// The pause interval is shared by the delay timer and the interpolation
+		// clock, so 125ms after the start must be 125ms of progress, not 925ms.
+		test.equal(t.update(1425), true)
+		test.equal(obj.x, 12.5)
+		test.equal(t.update(1550), true)
+		test.equal(obj.x, 25)
+		test.equal(t.update(2050), true)
+		test.equal(obj.x, 75)
+		test.deepEqual(
+			events,
+			['start', 'everyStart', 'update:0', 'update:0.125', 'update:0.25', 'update:0.75'],
+			'the start event stays single and precedes every update',
+		)
+
+		test.equal(t.update(2300), false)
+		test.equal(obj.x, 100)
+		test.equal(t.isPlaying(), false)
+		test.deepEqual(
+			events,
+			['start', 'everyStart', 'update:0', 'update:0.125', 'update:0.25', 'update:0.75', 'update:1', 'complete'],
+			'complete fires once, after the final interpolation',
+		)
+
+		test.equal(t.update(2400), false)
+		test.equal(obj.x, 100)
+		test.deepEqual(events, [
+			'start',
+			'everyStart',
+			'update:0',
+			'update:0.125',
+			'update:0.25',
+			'update:0.75',
+			'update:1',
+			'complete',
+		])
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.pause() inside the initial delay with group.update()'(test: Test): void {
+		const group = new TWEEN.Group()
+		const obj = {x: 0}
+		const events: string[] = []
+		const t = new TWEEN.Tween(obj, group).to({x: 100}, 1000).delay(500)
+
+		t.onStart(() => {
+			events.push('start')
+			test.equal(obj.x, 0, 'onStart fires with the starting value still in place')
+		})
+		t.onEveryStart(() => {
+			events.push('everyStart')
+		})
+		t.onUpdate((_object, elapsed) => {
+			events.push(`update:${elapsed}`)
+		})
+		t.onComplete(() => {
+			events.push('complete')
+		})
+
+		t.start(0)
+
+		group.update(100)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, [])
+
+		t.pause(100)
+		test.equal(t.isPaused(), true)
+
+		// The outer group keeps updating and even jumps far ahead of the delay
+		// window; the pause must not let any of that time be consumed twice.
+		group.update(5000)
+		group.update(20000)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, [], 'group updates during the pause do not start or animate the tween')
+		test.equal(t.isPlaying(), true)
+		test.equal(t.isPaused(), true)
+
+		t.resume(20000)
+		test.equal(t.isPaused(), false)
+
+		// 400ms of delay remained at the pause, so the delayed start is at
+		// 20000 + 400 = 20400 on the caller's timeline.
+		group.update(20399)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, [], 'the remaining delay is preserved after resume')
+
+		group.update(20400)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, ['start', 'everyStart', 'update:0'], 'the start lifecycle fires once at the delayed start')
+
+		group.update(20650)
+		test.equal(obj.x, 25, '250ms after the start is 25% of the interpolation')
+
+		group.update(21400)
+		test.equal(obj.x, 100)
+		test.equal(t.isPlaying(), false)
+		test.deepEqual(events, ['start', 'everyStart', 'update:0', 'update:0.25', 'update:1', 'complete'])
+
+		group.update(21500)
+		test.equal(obj.x, 100)
+		test.deepEqual(events, ['start', 'everyStart', 'update:0', 'update:0.25', 'update:1', 'complete'])
+
+		test.done()
+	},
+
+	'Test chained handoff when the parent is paused inside its initial delay'(test: Test): void {
+		const group = new TWEEN.Group()
+		const obj = {x: 0}
+		const events: string[] = []
+		const parent = new TWEEN.Tween(obj, group).to({x: 1000}, 1000).delay(500)
+		const child = new TWEEN.Tween(obj, group).to({x: 2000}, 400).delay(200)
+
+		parent.chain(child)
+
+		parent.onStart(() => {
+			events.push('parent.start')
+		})
+		parent.onEveryStart(() => {
+			events.push('parent.everyStart')
+		})
+		parent.onUpdate((_object, elapsed) => {
+			events.push(`parent.update:${elapsed}`)
+		})
+		parent.onComplete(() => {
+			events.push('parent.complete')
+		})
+		child.onStart(() => {
+			events.push('child.start')
+			test.equal(obj.x, 1000, 'the child starts from the value the parent finished on')
+		})
+		child.onEveryStart(() => {
+			events.push('child.everyStart')
+		})
+		child.onUpdate((_object, elapsed) => {
+			events.push(`child.update:${elapsed}`)
+		})
+		child.onComplete(() => {
+			events.push('child.complete')
+		})
+
+		parent.start(0)
+
+		group.update(100)
+		parent.pause(100)
+		test.equal(parent.isPaused(), true)
+
+		// The group keeps driving the paused chain; neither tween may advance.
+		group.update(2500)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, [])
+		test.equal(child.isPlaying(), false)
+
+		parent.resume(2500)
+		// 400ms of the parent's delay remained, so it starts at 2900.
+		group.update(2899)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, [])
+
+		group.update(2900)
+		test.equal(obj.x, 0)
+		test.deepEqual(events, ['parent.start', 'parent.everyStart', 'parent.update:0'])
+
+		group.update(3400)
+		test.equal(obj.x, 500, 'the parent progresses on the shifted timeline')
+
+		group.update(3899)
+		test.equal(obj.x, 999, 'the parent has not finished just before its completion time')
+		test.equal(parent.isPlaying(), true)
+		test.equal(child.isPlaying(), false)
+		test.deepEqual(events, [
+			'parent.start',
+			'parent.everyStart',
+			'parent.update:0',
+			'parent.update:0.5',
+			'parent.update:0.999',
+		])
+
+		// The outer update jumps past the parent's completion time (3900). The
+		// parent completes and starts the child, whose own delay pushes the
+		// child's first update to 4100. The handoff timestamp must be derived
+		// from the parent's shifted start time, not from the pause time and
+		// not from the time of the outer update. The child is added to the
+		// group during this update, so it is advanced in the following batch;
+		// it must land exactly on the delayed handoff point.
+		group.update(4100)
+		test.equal(obj.x, 1000)
+		test.equal(parent.isPlaying(), false)
+		test.equal(child.isPlaying(), true)
+		test.deepEqual(
+			events,
+			[
+				'parent.start',
+				'parent.everyStart',
+				'parent.update:0',
+				'parent.update:0.5',
+				'parent.update:0.999',
+				'parent.update:1',
+				'parent.complete',
+				'child.start',
+				'child.everyStart',
+				'child.update:0',
+			],
+			'the parent completes at its own completion time even when the outer update oversteps it, then hands off to the child',
+		)
+
+		group.update(4300)
+		test.equal(obj.x, 1500, 'the child interpolates on the shifted chain timeline')
+
+		group.update(4500)
+		test.equal(obj.x, 2000)
+		test.equal(child.isPlaying(), false)
+		const finalEvents = [
+			'parent.start',
+			'parent.everyStart',
+			'parent.update:0',
+			'parent.update:0.5',
+			'parent.update:0.999',
+			'parent.update:1',
+			'parent.complete',
+			'child.start',
+			'child.everyStart',
+			'child.update:0',
+			'child.update:0.5',
+			'child.update:1',
+			'child.complete',
+		]
+		test.deepEqual(events, finalEvents)
+
+		// Further outer updates must not restart the finished chain.
+		group.update(4600)
+		test.equal(obj.x, 2000)
+		test.deepEqual(events, finalEvents, 'the finished chain is not restarted by later outer updates')
+
+		test.done()
+	},
+
+	'Test pause() and resume() of an already started tween leaves playback unchanged'(test: Test): void {
+		// Plain playback: no delay, the tween is already animating when it is
+		// paused, and resuming continues from where it stopped.
+		{
+			const obj = {x: 0}
+			const events: string[] = []
+			const t = new TWEEN.Tween(obj).to({x: 100}, 1000)
+
+			t.onStart(() => events.push('start'))
+			t.onEveryStart(() => events.push('everyStart'))
+			t.onUpdate((_object, elapsed) => events.push(`update:${elapsed}`))
+			t.onComplete(() => events.push('complete'))
+
+			t.start(0)
+
+			test.equal(t.update(125), true)
+			test.equal(obj.x, 12.5)
+			test.deepEqual(events, ['start', 'everyStart', 'update:0.125'])
+
+			t.pause(125)
+			test.equal(t.update(5000), true)
+			test.equal(obj.x, 12.5)
+			test.deepEqual(events, ['start', 'everyStart', 'update:0.125'], 'no callbacks fire while paused')
+
+			t.resume(5000)
+			test.equal(t.update(5125), true)
+			test.equal(obj.x, 25, 'the first interpolation after resume continues the same logical time')
+			test.equal(t.update(5625), true)
+			test.equal(obj.x, 75)
+			test.equal(t.update(5875), false)
+			test.equal(obj.x, 100)
+			test.deepEqual(events, [
+				'start',
+				'everyStart',
+				'update:0.125',
+				'update:0.25',
+				'update:0.75',
+				'update:1',
+				'complete',
+			])
+
+			test.equal(t.update(6000), false)
+			test.deepEqual(events, [
+				'start',
+				'everyStart',
+				'update:0.125',
+				'update:0.25',
+				'update:0.75',
+				'update:1',
+				'complete',
+			])
+		}
+
+		// Delayed playback that has already passed its start point when it is
+		// paused: the delay is not replayed and the start event is not repeated.
+		{
+			const obj = {x: 0}
+			const events: string[] = []
+			const t = new TWEEN.Tween(obj).to({x: 100}, 1000).delay(500)
+
+			t.onStart(() => events.push('start'))
+			t.onEveryStart(() => events.push('everyStart'))
+			t.onUpdate((_object, elapsed) => events.push(`update:${elapsed}`))
+			t.onComplete(() => events.push('complete'))
+
+			t.start(0)
+
+			test.equal(t.update(625), true)
+			test.equal(obj.x, 12.5)
+			test.deepEqual(events, ['start', 'everyStart', 'update:0.125'])
+
+			t.pause(625)
+			test.equal(t.update(5000), true)
+			test.equal(obj.x, 12.5)
+			test.deepEqual(events, ['start', 'everyStart', 'update:0.125'], 'no callbacks fire while paused')
+
+			t.resume(5000)
+			test.equal(t.update(5125), true)
+			test.equal(obj.x, 25, 'the delay is not replayed and the tween continues from its elapsed time')
+			test.equal(t.update(5375), true)
+			test.equal(obj.x, 50)
+			test.equal(t.update(5875), false)
+			test.equal(obj.x, 100)
+			test.deepEqual(
+				events,
+				['start', 'everyStart', 'update:0.125', 'update:0.25', 'update:0.5', 'update:1', 'complete'],
+				'the start lifecycle is not repeated after resume',
+			)
+		}
+
+		test.done()
+	},
+
 	'Test TWEEN.Easing.generatePow(1) equals Linear'(test: Test): void {
 		const ease1 = TWEEN.Easing.generatePow(1)
 

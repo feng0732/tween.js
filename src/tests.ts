@@ -1,6 +1,6 @@
 import {tickTime, patchPerformanceNow, restorePerformanceNow} from './test-performance-now-fake'
 import * as TWEEN from './Index'
-import type {EasingFunctionGroup} from './Easing'
+import type {EasingFunction, EasingFunctionGroup} from './Easing'
 
 export const tests = {
 	hello(test: Test): void {
@@ -2742,6 +2742,513 @@ export const tests = {
 
 		test.done()
 	},
+
+	// -----------------------------------------------------------------------
+	// Elastic / Bounce round-trip mirroring
+	//
+	// The easing groups follow the Penner mirror convention
+	//   Out(t) = 1 - In(1 - t)
+	//   InOut(t) = 1 - InOut(1 - t)
+	// and Tween's yoyo/repeat playback consumes the same easing function with
+	// swapped start/end values. The tests below connect the pure curve math to
+	// property updates, the yoyo time mapping, repeat parity and completion
+	// boundaries, and guard finite output and continuous splicing around the
+	// elastic extrema and the bounce segment knots.
+	// -----------------------------------------------------------------------
+
+	'Elastic/Bounce mirror math: In/Out and InOut mirror identities hold on dense samples'(test: Test): void {
+		const points = gridPoints(2000, [
+			Number.EPSILON,
+			1e-12,
+			1e-9,
+			1e-7,
+			1 - Number.EPSILON,
+			1 - 1e-12,
+			1 - 1e-9,
+			1 - 1e-7,
+			0.2,
+			0.4,
+			0.6,
+			0.8,
+		])
+		const groups: Array<{name: string; group: EasingFunctionGroup}> = [
+			{name: 'Linear', group: TWEEN.Easing.Linear},
+			{name: 'Quadratic', group: TWEEN.Easing.Quadratic},
+			{name: 'Cubic', group: TWEEN.Easing.Cubic},
+			{name: 'Quartic', group: TWEEN.Easing.Quartic},
+			{name: 'Quintic', group: TWEEN.Easing.Quintic},
+			{name: 'Sinusoidal', group: TWEEN.Easing.Sinusoidal},
+			{name: 'Exponential', group: TWEEN.Easing.Exponential},
+			{name: 'Circular', group: TWEEN.Easing.Circular},
+			{name: 'Elastic', group: TWEEN.Easing.Elastic},
+			{name: 'Back', group: TWEEN.Easing.Back},
+			{name: 'Bounce', group: TWEEN.Easing.Bounce},
+		]
+
+		for (const {name, group} of groups) {
+			assertMirrorIdentity(
+				test,
+				group.Out,
+				(t: number) => 1 - group.In(1 - t),
+				points,
+				MIRROR_MATH_TOLERANCE,
+				`${name}.Out must equal 1 - ${name}.In(1 - t)`,
+			)
+			assertMirrorIdentity(
+				test,
+				group.InOut,
+				(t: number) => 1 - group.InOut(1 - t),
+				points,
+				MIRROR_MATH_TOLERANCE,
+				`${name}.InOut must be antisymmetric around 0.5`,
+			)
+		}
+
+		// InOut is composed from the In/Out halves for every group except Back,
+		// whose InOut uses a stronger tension constant (1.70158 * 1.525).
+		const composedGroups = groups.filter(({name}) => name !== 'Back')
+		for (const {name, group} of composedGroups) {
+			assertMirrorIdentity(
+				test,
+				group.InOut,
+				(t: number) => (t < 0.5 ? 0.5 * group.In(2 * t) : 0.5 * group.Out(2 * t - 1) + 0.5),
+				points,
+				MIRROR_MATH_TOLERANCE,
+				`${name}.InOut must compose its In/Out halves`,
+			)
+		}
+
+		// Exact endpoints and midpoint for the elastic and bounce curves.
+		const elasticBounceNames = ['Elastic', 'Bounce'] as const
+		for (const name of elasticBounceNames) {
+			const group = TWEEN.Easing[name]
+			test.equal(group.In(0), 0, `${name}.In(0) must be exactly 0`)
+			test.equal(group.Out(0), 0, `${name}.Out(0) must be exactly 0`)
+			test.equal(group.InOut(0), 0, `${name}.InOut(0) must be exactly 0`)
+			test.equal(group.In(1), 1, `${name}.In(1) must be exactly 1`)
+			test.equal(group.Out(1), 1, `${name}.Out(1) must be exactly 1`)
+			test.equal(group.InOut(1), 1, `${name}.InOut(1) must be exactly 1`)
+			test.equal(group.InOut(0.5), 0.5, `${name}.InOut(0.5) must be exactly 0.5`)
+
+			assertFiniteCurve(test, group.In, points, `${name}.In`)
+			assertFiniteCurve(test, group.Out, points, `${name}.Out`)
+			assertFiniteCurve(test, group.InOut, points, `${name}.InOut`)
+		}
+
+		test.done()
+	},
+
+	'Elastic mirror math: overshoot direction and anchored extrema are mirrored correctly'(test: Test): void {
+		const Elastic = TWEEN.Easing.Elastic
+		const dense = gridPoints(4000)
+
+		// Anchored extrema of the shipped elastic formulas (default amplitude
+		// and the 5*PI phase convention).
+		assertClose(test, Elastic.Out(0.2), 1.25, 1e-12, 'Elastic.Out first positive overshoot peak')
+		assertClose(test, Elastic.Out(0.4), 0.9375, 1e-12, 'Elastic.Out first trough')
+		assertClose(test, Elastic.Out(0.6), 1.015625, 1e-12, 'Elastic.Out second positive peak')
+		assertClose(test, Elastic.In(0.8), -0.25, 1e-12, 'Elastic.In mirrored negative overshoot')
+		assertClose(test, Elastic.In(0.25), 0.00390625, 1e-12, 'Elastic.In quarter anchor')
+		assertClose(test, Elastic.Out(0.2), 1 - Elastic.In(0.8), 1e-12, 'peak/trough mirror link')
+
+		assertFiniteCurve(test, Elastic.Out, dense, 'Elastic.Out dense scan')
+		assertFiniteCurve(test, Elastic.In, dense, 'Elastic.In dense scan')
+		assertFiniteCurve(test, Elastic.InOut, dense, 'Elastic.InOut dense scan')
+
+		// Direction scan: Out overshoots ABOVE the end value 1 near t = 0.2,
+		// while its In mirror overshoots BELOW the start value 0 at the
+		// mirrored parameter near t = 0.8. The two excursion magnitudes match.
+		let outPeak = Number.NEGATIVE_INFINITY
+		let outPeakAt = -1
+		let inTrough = Number.POSITIVE_INFINITY
+		let inTroughAt = -1
+		let maxAbs = 0
+		for (const t of dense) {
+			const outV = Elastic.Out(t)
+			const inV = Elastic.In(t)
+			maxAbs = Math.max(maxAbs, Math.abs(outV), Math.abs(inV))
+			if (t > 0.15 && t < 0.25 && outV > outPeak) {
+				outPeak = outV
+				outPeakAt = t
+			}
+			if (t > 0.75 && t < 0.85 && inV < inTrough) {
+				inTrough = inV
+				inTroughAt = t
+			}
+		}
+		test.ok(outPeak > 1.2, `Elastic.Out must overshoot above 1 near t=0.2 (peak=${outPeak} at t=${outPeakAt})`)
+		test.ok(inTrough < -0.2, `Elastic.In must overshoot below 0 near t=0.8 (trough=${inTrough} at t=${inTroughAt})`)
+		assertClose(test, outPeak, 1 - inTrough, 1e-10, 'mirrored elastic overshoot magnitudes must match')
+		test.ok(maxAbs < 2, `Elastic outputs stay bounded for the default parameters (max |v|=${maxAbs})`)
+
+		// The InOut half-branch splice at 0.5 must be continuous.
+		test.equal(Elastic.InOut(0.5), 0.5, 'Elastic.InOut(0.5) exact midpoint')
+		const midEpsilon = 1e-6
+		const midJump = Math.abs(Elastic.InOut(0.5 + midEpsilon) - Elastic.InOut(0.5 - midEpsilon))
+		test.ok(midJump < 1e-3, `Elastic.InOut branch splice at 0.5 is continuous (jump=${midJump})`)
+
+		test.done()
+	},
+
+	'Bounce mirror math: segment knots splice continuously and In is the Out mirror'(test: Test): void {
+		const Bounce = TWEEN.Easing.Bounce
+		const fine = gridPoints(6000)
+		const knots = [1 / 2.75, 2 / 2.75, 2.5 / 2.75]
+		const impactMinima: Array<{at: number; value: number}> = [
+			{at: 1.5 / 2.75, value: 0.75},
+			{at: 2.25 / 2.75, value: 0.9375},
+			{at: 2.625 / 2.75, value: 0.984375},
+		]
+
+		assertMirrorIdentity(
+			test,
+			Bounce.In,
+			(t: number) => 1 - Bounce.Out(1 - t),
+			fine,
+			MIRROR_MATH_TOLERANCE,
+			'Bounce.In is defined as the exact mirror of Bounce.Out',
+		)
+		assertMirrorIdentity(
+			test,
+			Bounce.InOut,
+			(t: number) => 1 - Bounce.InOut(1 - t),
+			fine,
+			MIRROR_MATH_TOLERANCE,
+			'Bounce.InOut is antisymmetric around 0.5',
+		)
+		assertFiniteCurve(test, Bounce.Out, fine, 'Bounce.Out fine scan')
+		assertFiniteCurve(test, Bounce.In, fine, 'Bounce.In fine scan')
+		assertFiniteCurve(test, Bounce.InOut, fine, 'Bounce.InOut fine scan')
+
+		for (const knot of knots) {
+			// Every parabolic arc meets the next at the target value 1.
+			assertClose(test, Bounce.Out(knot), 1, MIRROR_MATH_TOLERANCE, `Bounce.Out knot at ${knot} splices at 1`)
+
+			// Value continuity across the branch switch: samples just either
+			// side of the knot stay arbitrarily close to the knot value.
+			const epsilon = 1e-9
+			const left = Bounce.Out(knot - epsilon)
+			const right = Bounce.Out(knot + epsilon)
+			assertClose(test, left, 1, 1e-7, `Bounce.Out left side of knot ${knot} is continuous`)
+			assertClose(test, right, 1, 1e-7, `Bounce.Out right side of knot ${knot} is continuous`)
+			test.ok(Math.abs(right - left) < 1e-7, `Bounce.Out has no jump at knot ${knot} (left=${left}, right=${right})`)
+		}
+
+		for (const minimum of impactMinima) {
+			assertClose(
+				test,
+				Bounce.Out(minimum.at),
+				minimum.value,
+				MIRROR_MATH_TOLERANCE,
+				`Bounce.Out impact minimum at ${minimum.at} equals ${minimum.value}`,
+			)
+		}
+
+		test.equal(Bounce.InOut(0.5), 0.5, 'Bounce.InOut(0.5) exact midpoint')
+		test.done()
+	},
+
+	'Elastic/Bounce forward playback updates properties exactly like the sampled curve math'(test: Test): void {
+		const DURATION = 1000
+		const fractions = [
+			0, 0.001, 0.01, 0.05, 0.1, 0.2, 0.25, 0.3, 0.363636, 0.4, 0.5, 0.727273, 0.75, 0.909091, 0.99, 0.999, 1,
+		]
+		const cases: Array<{name: string; ease: EasingFunction; from: number; to: number}> = [
+			{name: 'Elastic.Out 0->1', ease: TWEEN.Easing.Elastic.Out, from: 0, to: 1},
+			{name: 'Elastic.In 0->1', ease: TWEEN.Easing.Elastic.In, from: 0, to: 1},
+			{name: 'Elastic.InOut 0->1', ease: TWEEN.Easing.Elastic.InOut, from: 0, to: 1},
+			{name: 'Elastic.Out 10->40 (scaled overshoot)', ease: TWEEN.Easing.Elastic.Out, from: 10, to: 40},
+			{name: 'Bounce.Out 0->1', ease: TWEEN.Easing.Bounce.Out, from: 0, to: 1},
+		]
+
+		for (const c of cases) {
+			const obj = {x: c.from}
+			const tween = new TWEEN.Tween(obj)
+			tween.to({x: c.to}, DURATION).easing(c.ease).start(0)
+
+			const times = fractions.map(fraction => Math.round(fraction * DURATION))
+			const samples = driveTweenSamples(tween, obj, times)
+
+			samples.forEach((sample, index) => {
+				const fraction = fractions[index]
+				const portion = sample.time / DURATION
+				assertClose(
+					test,
+					sample.portion,
+					portion,
+					MIRROR_MATH_TOLERANCE,
+					`${c.name}: onUpdate portion matches elapsed time at t=${sample.time}`,
+				)
+				const expected = c.from + (c.to - c.from) * c.ease(portion)
+				assertClose(
+					test,
+					sample.x,
+					expected,
+					MIRROR_PLAYBACK_TOLERANCE,
+					`${c.name}: property update matches curve ${c.ease.name ?? 'easing'}(${fraction}) at t=${sample.time}`,
+				)
+				test.ok(Number.isFinite(sample.x), `${c.name}: finite property value at t=${sample.time}`)
+			})
+
+			// At the exact completion boundary the easing endpoint wins and the
+			// property lands on the target, even for overshooting curves.
+			test.equal(obj.x, c.to, `${c.name}: exact target value at duration boundary`)
+		}
+
+		// The scaled elastic case must carry its overshoot direction into the
+		// property space: at u=0.2 the curve is 1.25, so x = 10 + 30*1.25 = 47.5,
+		// past the target 40 in the positive direction.
+		const scaled = {x: 10}
+		const scaledTween = new TWEEN.Tween(scaled)
+		scaledTween.to({x: 40}, DURATION).easing(TWEEN.Easing.Elastic.Out).start(0)
+		const scaledSamples = driveTweenSamples(scaledTween, scaled, [200, 1000])
+		assertClose(test, scaledSamples[0].x, 47.5, 1e-12, 'elastic overshoot maps to positive property overshoot')
+		test.equal(scaledSamples[1].x, 40, 'scaled elastic tween lands exactly on target at completion')
+
+		test.done()
+	},
+
+	'Elastic round-trip mirror: yoyo reverse leg is the swapped-endpoint and In/Out mirror curve'(test: Test): void {
+		const Elastic = TWEEN.Easing.Elastic
+		const Bounce = TWEEN.Easing.Bounce
+		const cases: YoyoMirrorCase[] = [
+			{
+				name: 'Elastic.Out yoyo',
+				ease: Elastic.Out,
+				mirror: Elastic.In,
+				forwardAnchor: {at: 0.25, value: 1.125},
+				reverseAnchor: {at: 0.25, value: -0.125},
+			},
+			{
+				name: 'Elastic.In yoyo',
+				ease: Elastic.In,
+				mirror: Elastic.Out,
+				forwardAnchor: {at: 0.25, value: 0.00390625},
+				reverseAnchor: {at: 0.75, value: 1.125},
+			},
+			{
+				name: 'Elastic.InOut yoyo',
+				ease: Elastic.InOut,
+				mirror: Elastic.InOut,
+			},
+			{
+				name: 'Bounce.Out yoyo',
+				ease: Bounce.Out,
+				mirror: Bounce.In,
+				reverseAnchor: {at: 0.25, value: 0.52734375},
+			},
+		]
+
+		for (const c of cases) {
+			checkYoyoMirrorRoundTrip(test, c)
+		}
+
+		test.done()
+	},
+
+	'Non-elastic easing groups preserve forward/yoyo mirror playback semantics'(test: Test): void {
+		const Easing = TWEEN.Easing
+		const cases: YoyoMirrorCase[] = [
+			{name: 'Linear', ease: Easing.Linear.None, mirror: Easing.Linear.None},
+			{name: 'Quadratic', ease: Easing.Quadratic.Out, mirror: Easing.Quadratic.In},
+			{name: 'Cubic', ease: Easing.Cubic.Out, mirror: Easing.Cubic.In},
+			{name: 'Quartic', ease: Easing.Quartic.Out, mirror: Easing.Quartic.In},
+			{name: 'Quintic', ease: Easing.Quintic.Out, mirror: Easing.Quintic.In},
+			{name: 'Sinusoidal', ease: Easing.Sinusoidal.Out, mirror: Easing.Sinusoidal.In},
+			{name: 'Circular', ease: Easing.Circular.Out, mirror: Easing.Circular.In},
+			{name: 'Back', ease: Easing.Back.Out, mirror: Easing.Back.In},
+			{name: 'Bounce.InOut', ease: Easing.Bounce.InOut, mirror: Easing.Bounce.InOut},
+		]
+
+		// The shared round-trip harness asserts curve-math tracking, swapped
+		// endpoint formulas, mirror identities and exact boundary values for
+		// every non-elastic group as well.
+		for (const c of cases) {
+			checkYoyoMirrorRoundTrip(test, c)
+		}
+
+		// Canonical Linear yoyo time table (the existing playback contract).
+		const obj = {x: 0}
+		const tween = new TWEEN.Tween(obj)
+		tween.to({x: 100}, 1000).easing(Easing.Linear.None).repeat(1).yoyo(true).start(0)
+
+		tween.update(250)
+		test.equal(obj.x, 25, 'Linear yoyo forward quarter')
+		tween.update(1000)
+		test.equal(obj.x, 100, 'Linear yoyo forward boundary')
+		tween.update(1250)
+		test.equal(obj.x, 75, 'Linear yoyo reverse quarter')
+		tween.update(2000)
+		test.equal(obj.x, 0, 'Linear yoyo round trip returns to start')
+
+		test.done()
+	},
+
+	'Elastic repeat boundaries: yoyo parity and non-yoyo restarts stay exact and finite'(test: Test): void {
+		const DURATION = 1000
+		const ElasticOut = TWEEN.Easing.Elastic.Out
+
+		// yoyo(repeatCount) plays repeatCount + 1 legs whose boundary values
+		// alternate between the end value (odd legs, forward) and the start
+		// value (even legs, reversed).
+		for (const repeatCount of [0, 1, 2, 3]) {
+			const obj = {x: 0}
+			let repeatEvents = 0
+			let completeEvents = 0
+			const tween = new TWEEN.Tween(obj)
+			tween
+				.to({x: 1}, DURATION)
+				.easing(ElasticOut)
+				.repeat(repeatCount)
+				.yoyo(true)
+				.onRepeat(() => {
+					repeatEvents += 1
+				})
+				.onComplete(() => {
+					completeEvents += 1
+				})
+			tween.start(0)
+
+			const legCount = repeatCount + 1
+			for (let leg = 1; leg <= legCount; leg += 1) {
+				const returnValue = tween.update(leg * DURATION)
+				const expectedBoundary = leg % 2 === 1 ? 1 : 0
+				test.equal(
+					obj.x,
+					expectedBoundary,
+					`yoyo repeat=${repeatCount} leg=${leg} must land on the ${
+						expectedBoundary === 1 ? 'forward end' : 'reversed start'
+					} value`,
+				)
+				test.ok(Number.isFinite(obj.x), `yoyo repeat=${repeatCount} leg=${leg} finite`)
+				if (leg < legCount) {
+					test.equal(returnValue, true, `yoyo repeat=${repeatCount} still playing after leg ${leg}`)
+				} else {
+					test.equal(returnValue, false, `yoyo repeat=${repeatCount} reports completion after final leg`)
+				}
+			}
+
+			test.equal(repeatEvents, repeatCount, `yoyo repeat=${repeatCount} fires onRepeat ${repeatCount} times`)
+			test.equal(completeEvents, 1, `yoyo repeat=${repeatCount} fires onComplete once`)
+			test.equal(tween.isPlaying(), false, `yoyo repeat=${repeatCount} is stopped after the last leg`)
+		}
+
+		// Without yoyo every repeat restarts the same forward 0 -> 1 elastic
+		// leg, so each boundary is exactly 1 and each quarter sample reproduces
+		// the same Elastic.Out(0.25) overshoot.
+		const obj = {x: 0}
+		let repeatEvents = 0
+		let completeEvents = 0
+		const repeating = new TWEEN.Tween(obj)
+		repeating
+			.to({x: 1}, DURATION)
+			.easing(ElasticOut)
+			.repeat(2)
+			.yoyo(false)
+			.onRepeat(() => {
+				repeatEvents += 1
+			})
+			.onComplete(() => {
+				completeEvents += 1
+			})
+		repeating.start(0)
+
+		repeating.update(DURATION)
+		test.equal(obj.x, 1, 'non-yoyo first leg boundary is the end value')
+		repeating.update(DURATION + 250)
+		assertClose(
+			test,
+			obj.x,
+			ElasticOut(0.25),
+			MIRROR_PLAYBACK_TOLERANCE,
+			'non-yoyo second leg reproduces the forward elastic quarter',
+		)
+		repeating.update(2 * DURATION)
+		test.equal(obj.x, 1, 'non-yoyo second leg boundary is the end value')
+		repeating.update(2 * DURATION + 250)
+		assertClose(
+			test,
+			obj.x,
+			ElasticOut(0.25),
+			MIRROR_PLAYBACK_TOLERANCE,
+			'non-yoyo third leg reproduces the forward elastic quarter',
+		)
+		repeating.update(3 * DURATION)
+		test.equal(obj.x, 1, 'non-yoyo final boundary is the end value')
+		test.equal(repeatEvents, 2, 'non-yoyo repeat(2) fires onRepeat twice')
+		test.equal(completeEvents, 1, 'non-yoyo repeat(2) fires onComplete once')
+		test.equal(repeating.isPlaying(), false, 'non-yoyo repeat(2) finishes')
+
+		test.done()
+	},
+
+	'Completion boundary regression: Tween.end() lands exactly on endpoints despite timestamp rounding noise'(
+		test: Test,
+	): void {
+		// Tween.end() synthesizes update(_startTime + duration). With a real
+		// (large, non-integer) performance.now() clock the subtraction can
+		// round a ULP below the duration; the boundary handling must still
+		// sample easing(1) and complete synchronously. The controlled clock
+		// includes a timestamp that deterministically exhibits the drift.
+		patchPerformanceNow()
+		try {
+			const clocks = [0, 47.194836, 123456.789, 3600000.5]
+			for (const clock of clocks) {
+				tickTime(clock)
+
+				const linearObject = {x: 0}
+				let linearCompletes = 0
+				const linearTween = new TWEEN.Tween(linearObject)
+				linearTween.to({x: 50}, 1000).onComplete(() => {
+					linearCompletes += 1
+				})
+				linearTween.start() // uses the patched performance.now()
+				linearTween.end()
+				test.equal(linearObject.x, 50, `end() Linear reaches the exact target at clock=${clock}`)
+				test.equal(linearCompletes, 1, `end() Linear fires onComplete at clock=${clock}`)
+				test.equal(linearTween.isPlaying(), false, `end() Linear stops at clock=${clock}`)
+
+				tickTime(clock)
+				const elasticObject = {x: 0}
+				let elasticCompletes = 0
+				const elasticTween = new TWEEN.Tween(elasticObject)
+				elasticTween
+					.to({x: 1}, 1000)
+					.easing(TWEEN.Easing.Elastic.Out)
+					.onComplete(() => {
+						elasticCompletes += 1
+					})
+				elasticTween.start()
+				elasticTween.end()
+				test.equal(
+					elasticObject.x,
+					1,
+					`end() Elastic reaches the exact endpoint (no residual overshoot) at clock=${clock}`,
+				)
+				test.equal(elasticCompletes, 1, `end() Elastic fires onComplete at clock=${clock}`)
+				test.equal(elasticTween.isPlaying(), false, `end() Elastic stops at clock=${clock}`)
+			}
+		} finally {
+			restorePerformanceNow()
+		}
+
+		// Deterministic explicit-time end() for a midpoint-branching curve.
+		const object = {x: 0}
+		let completes = 0
+		const tween = new TWEEN.Tween(object)
+		tween
+			.to({x: 100}, 250)
+			.easing(TWEEN.Easing.Elastic.InOut)
+			.onComplete(() => {
+				completes += 1
+			})
+		tween.start(0)
+		tween.end()
+		test.equal(object.x, 100, 'end() with explicit start time reaches the target')
+		test.equal(completes, 1, 'end() with explicit start time fires onComplete')
+
+		test.done()
+	},
 }
 
 type Test = {
@@ -2772,3 +3279,230 @@ diff : ${diff}`,
 // start.
 
 // TODO test onRepeat
+
+// ---------------------------------------------------------------------------
+// Helpers for the Elastic/Bounce round-trip mirror tests
+// ---------------------------------------------------------------------------
+
+const MIRROR_MATH_TOLERANCE = 1e-12
+const MIRROR_PLAYBACK_TOLERANCE = 1e-10
+
+function assertClose(test: Test, actual: number, expected: number, tolerance: number, message: string): void {
+	const diff = Math.abs(actual - expected)
+	test.ok(
+		diff <= tolerance,
+		`${message}\nactual: ${actual}\nexpected: ${expected}\ndiff: ${diff}\ntolerance: ${tolerance}`,
+	)
+}
+
+function gridPoints(count: number, extras: number[] = []): number[] {
+	const points: number[] = []
+	for (let i = 0; i <= count; i += 1) {
+		points.push(i / count)
+	}
+	for (const point of extras) {
+		points.push(point)
+	}
+	return points
+}
+
+function maxPairError(
+	a: (amount: number) => number,
+	b: (amount: number) => number,
+	points: number[],
+): {max: number; at: number} {
+	let max = 0
+	let at = -1
+	for (const t of points) {
+		const error = Math.abs(a(t) - b(t))
+		if (error > max) {
+			max = error
+			at = t
+		}
+	}
+	return {max, at}
+}
+
+function assertMirrorIdentity(
+	test: Test,
+	a: (amount: number) => number,
+	b: (amount: number) => number,
+	points: number[],
+	tolerance: number,
+	label: string,
+): void {
+	const {max, at} = maxPairError(a, b, points)
+	test.ok(max <= tolerance, `${label}: max mismatch ${max} at t=${at} (tolerance ${tolerance})`)
+}
+
+function assertFiniteCurve(test: Test, fn: (amount: number) => number, points: number[], label: string): void {
+	const bad: string[] = []
+	for (const t of points) {
+		const value = fn(t)
+		if (!Number.isFinite(value)) {
+			bad.push(`t=${t}:${String(value)}`)
+		}
+	}
+	test.ok(bad.length === 0, `${label} produced non-finite output: ${bad.slice(0, 5).join(', ')}`)
+}
+
+interface TweenSample {
+	time: number
+	portion: number
+	x: number
+}
+
+/**
+ * Drives a tween through the given absolute update times and records the
+ * engine-reported easing portion together with the resulting property value.
+ * Exactly one update() call is made per time, in array order.
+ */
+function driveTweenSamples(tween: TWEEN.Tween<{x: number}>, object: {x: number}, times: number[]): TweenSample[] {
+	const samples: TweenSample[] = []
+	tween.onUpdate((_object: {x: number}, portion: number) => {
+		samples.push({time: 0, portion, x: object.x})
+	})
+	for (const time of times) {
+		tween.update(time)
+		const sample = samples[samples.length - 1]
+		if (sample) {
+			sample.time = time
+		}
+	}
+	return samples
+}
+
+interface YoyoAnchor {
+	at: number
+	value: number
+}
+
+interface YoyoMirrorCase {
+	name: string
+	ease: EasingFunction
+	mirror: EasingFunction
+	forwardAnchor?: YoyoAnchor
+	reverseAnchor?: YoyoAnchor
+}
+
+/**
+ * Runs a repeat(1).yoyo(true) round trip (forward leg 0 -> 1, then the swapped
+ * reverse leg 1 -> 0) and checks, sample by sample, that:
+ *  - the engine portion matches the yoyo time mapping;
+ *  - property values equal the curve math for the forward leg;
+ *  - reverse values equal the swapped-endpoint formula 1 - E(u);
+ *  - reverse values equal the time-mirrored counterpart curve M(1 - u);
+ *  - the splice and final boundaries are exact and every value is finite.
+ */
+function checkYoyoMirrorRoundTrip(test: Test, c: YoyoMirrorCase, duration = 1000): void {
+	const obj = {x: 0}
+	const tween = new TWEEN.Tween(obj)
+	let repeatCount = 0
+	let completeCount = 0
+	tween
+		.to({x: 1}, duration)
+		.easing(c.ease)
+		.repeat(1)
+		.yoyo(true)
+		.onRepeat(() => {
+			repeatCount += 1
+		})
+		.onComplete(() => {
+			completeCount += 1
+		})
+	tween.start(0)
+
+	const forwardFractions = [0, 0.01, 0.05, 0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.95, 0.99, 1]
+	const reverseFractions = [0.01, 0.05, 0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.95, 0.99, 1]
+	const forwardTimes = forwardFractions.map(fraction => Math.round(fraction * duration))
+	const reverseTimes = reverseFractions.map(fraction => duration + Math.round(fraction * duration))
+
+	const forward = driveTweenSamples(tween, obj, forwardTimes)
+	const reverse = driveTweenSamples(tween, obj, reverseTimes)
+
+	test.equal(repeatCount, 1, `${c.name}: exactly one repeat transition (one yoyo reverse leg)`)
+	test.equal(completeCount, 1, `${c.name}: exactly one completion`)
+	test.equal(tween.isPlaying(), false, `${c.name}: tween is no longer playing after the round trip`)
+	test.equal(obj.x, 0, `${c.name}: round trip returns the property to its exact start value`)
+	test.equal(forward[forward.length - 1].x, 1, `${c.name}: forward leg splices at the exact end value`)
+	test.equal(reverse[reverse.length - 1].x, 0, `${c.name}: reverse leg ends at the exact start value`)
+
+	for (const sample of forward) {
+		const portion = sample.time / duration
+		assertClose(
+			test,
+			sample.portion,
+			portion,
+			MIRROR_MATH_TOLERANCE,
+			`${c.name}: engine portion matches forward time at t=${sample.time}`,
+		)
+		assertClose(
+			test,
+			sample.x,
+			c.ease(portion),
+			MIRROR_PLAYBACK_TOLERANCE,
+			`${c.name}: forward property matches curve math at u=${portion}`,
+		)
+		test.ok(Number.isFinite(sample.x), `${c.name}: finite forward value at t=${sample.time}`)
+	}
+
+	for (const sample of reverse) {
+		const portion = (sample.time - duration) / duration
+		assertClose(
+			test,
+			sample.portion,
+			portion,
+			MIRROR_MATH_TOLERANCE,
+			`${c.name}: engine portion matches yoyo reverse time at t=${sample.time}`,
+		)
+		// The yoyo leg swaps start/end but keeps the same easing function:
+		// x = 1 + (0 - 1) * E(u) = 1 - E(u).
+		assertClose(
+			test,
+			sample.x,
+			1 - c.ease(portion),
+			MIRROR_PLAYBACK_TOLERANCE,
+			`${c.name}: reverse property matches the swapped-endpoint curve at u=${portion}`,
+		)
+		// The In/Out mirror convention turns that into the time-mirrored
+		// counterpart curve: 1 - E(u) = mirrorEase(1 - u).
+		assertClose(
+			test,
+			sample.x,
+			c.mirror(1 - portion),
+			MIRROR_PLAYBACK_TOLERANCE,
+			`${c.name}: reverse property matches the mirrored curve at 1-u=${1 - portion}`,
+		)
+		test.ok(Number.isFinite(sample.x), `${c.name}: finite reverse value at t=${sample.time}`)
+	}
+
+	if (c.forwardAnchor) {
+		const anchor = c.forwardAnchor
+		const sample = forward.find(s => Math.abs(s.time / duration - anchor.at) < 1e-9)
+		test.ok(sample !== undefined, `${c.name}: forward anchor sample at u=${anchor.at} exists`)
+		if (sample) {
+			assertClose(
+				test,
+				sample.x,
+				anchor.value,
+				MIRROR_PLAYBACK_TOLERANCE,
+				`${c.name}: forward overshoot anchor at u=${anchor.at}`,
+			)
+		}
+	}
+
+	if (c.reverseAnchor) {
+		const anchor = c.reverseAnchor
+		const sample = reverse.find(s => Math.abs((s.time - duration) / duration - anchor.at) < 1e-9)
+		test.ok(sample !== undefined, `${c.name}: reverse anchor sample at u=${anchor.at} exists`)
+		if (sample) {
+			assertClose(
+				test,
+				sample.x,
+				anchor.value,
+				MIRROR_PLAYBACK_TOLERANCE,
+				`${c.name}: reverse mirror overshoot anchor at u=${anchor.at}`,
+			)
+		}
+	}
+}

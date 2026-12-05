@@ -473,6 +473,17 @@ export class Tween<T extends UnknownProps = any> {
 		const durationAndDelay = this._duration + (this._repeatDelayTime ?? this._delayTime)
 		const totalTime = this._duration + this._repeat * durationAndDelay
 
+		// Times synthesized at an exact boundary (notably Tween.end(), which
+		// passes `_startTime + _duration`) can round-trip a ULP away from
+		// `_duration` after the subtraction above. Treat only that floating-point
+		// noise window around the boundary as the boundary so the easing samples
+		// its exact endpoint and the completion/repeat branch still runs. The
+		// window is far below any real frame interval and must not match times
+		// well past the duration (which the repeat-cycle math handles).
+		const boundaryTolerance =
+			Number.EPSILON * Math.max(1, Math.abs(time), Math.abs(this._startTime), this._duration) * 8
+		const atDurationBoundary = this._duration > 0 && Math.abs(elapsedTime - this._duration) <= boundaryTolerance
+
 		const calculateElapsedPortion = () => {
 			if (this._duration === 0) return 1
 			if (elapsedTime > totalTime) {
@@ -488,6 +499,9 @@ export class Tween<T extends UnknownProps = any> {
 			if (portion === 0 && elapsedTime === this._duration) {
 				return 1
 			}
+			if (atDurationBoundary) {
+				return 1
+			}
 			return portion
 		}
 		const elapsed = calculateElapsedPortion()
@@ -500,7 +514,7 @@ export class Tween<T extends UnknownProps = any> {
 			this._onUpdateCallback(this._object, elapsed)
 		}
 
-		if (this._duration === 0 || elapsedTime >= this._duration) {
+		if (this._duration === 0 || elapsedTime >= this._duration || atDurationBoundary) {
 			if (this._repeat > 0) {
 				const completeCount = Math.min(Math.trunc((elapsedTime - this._duration) / durationAndDelay) + 1, this._repeat)
 				if (isFinite(this._repeat)) {

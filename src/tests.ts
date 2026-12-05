@@ -1032,6 +1032,516 @@ export const tests = {
 		test.done()
 	},
 
+	'Test TWEEN.Tween.startFromCurrentValues resamples the start while a plain start reuses the cached start'(
+		test: Test,
+	): void {
+		const obj = {x: 0},
+			t = new TWEEN.Tween(obj).to({x: 100}, 1000)
+
+		// First play: the tween caches start = 0.
+		t.start(0)
+		test.equal(obj.x, 0, 'first play starts at the cached start value')
+		t.update(500)
+		test.equal(obj.x, 50, 'first play reaches the midpoint')
+		t.update(1000)
+		test.equal(obj.x, 100, 'first play reaches the end value')
+		t.stop()
+
+		// The scene moved the target in between plays.
+		obj.x = 250
+
+		// A plain replay keeps the cached start (0) and ignores the moved target.
+		t.start(0)
+		test.equal(obj.x, 250, 'plain start() does not touch the target until the first update')
+		t.update(0)
+		test.equal(obj.x, 0, 'plain replay snaps the target back to the cached start on the first frame')
+		t.update(500)
+		test.equal(obj.x, 50, 'plain replay midpoint comes from the cached start')
+		t.update(1000)
+		test.equal(obj.x, 100, 'plain replay ends at the end value')
+		t.stop()
+
+		// startFromCurrentValues resamples the start from the moved target.
+		obj.x = 25
+		t.startFromCurrentValues(0)
+		test.equal(obj.x, 25, 'startFromCurrentValues does not touch the target until the first update')
+		t.update(0)
+		test.equal(obj.x, 25, 'resampled replay begins at the current value on the first frame')
+		t.update(500)
+		test.equal(obj.x, 62.5, 'resampled replay midpoint is measured from the new start')
+		t.update(1000)
+		test.equal(obj.x, 100, 'resampled replay still ends at the end value')
+		t.stop()
+
+		// A later plain replay reuses the resampled start rather than the freshly moved target.
+		obj.x = 600
+		t.start(0)
+		t.update(0)
+		test.equal(obj.x, 25, 'plain replay after resampling reuses the sampled start')
+		t.update(500)
+		test.equal(obj.x, 62.5, 'plain replay after resampling keeps the sampled midpoint')
+		t.update(1000)
+		test.equal(obj.x, 100, 'plain replay after resampling keeps the end value')
+		t.stop()
+
+		// Resampling again picks up the target where the scene left it.
+		obj.x = 80
+		t.startFromCurrentValues(0)
+		t.update(0)
+		test.equal(obj.x, 80, 'a second resample samples the new current value')
+		t.update(1000)
+		test.equal(obj.x, 100, 'a second resample still ends at the end value')
+		t.stop()
+
+		// start() with overrideStartingValues = true is the same path as startFromCurrentValues.
+		obj.x = 10
+		t.start(0, true)
+		t.update(0)
+		test.equal(obj.x, 10, 'start(time, true) resamples like startFromCurrentValues')
+		t.update(500)
+		test.equal(obj.x, 55, 'start(time, true) midpoint is measured from the sampled start')
+		t.update(1000)
+		test.equal(obj.x, 100, 'start(time, true) ends at the end value')
+		t.stop()
+
+		// Resampling is ignored while the tween is already playing.
+		// The cached start is still 10 from the start(time, true) call above.
+		obj.x = 0
+		t.start(0)
+		t.update(500)
+		test.equal(obj.x, 55, 'plain replay still reuses the cached start from the last resample')
+		obj.x = 70
+		t.startFromCurrentValues(500)
+		test.equal(obj.x, 70, 'startFromCurrentValues is a no-op while playing')
+		test.equal(t.isPlaying(), true, 'the tween keeps playing')
+		t.update(1000)
+		test.equal(obj.x, 100, 'the in-flight tween continues to its original end value')
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.startFromCurrentValues resamples nested property and array start values'(test: Test): void {
+		const end = {pos: {x: 100, y: -100}, scale: [100, -100], alpha: 100}
+		const obj = {pos: {x: 0, y: 0}, scale: [0, 0], alpha: 0}
+		const t = new TWEEN.Tween(obj).to(end, 1000)
+
+		// First play caches nested start values from the original target state.
+		t.start(0)
+		t.update(0)
+		test.deepEqual(obj, {pos: {x: 0, y: 0}, scale: [0, 0], alpha: 0}, 'first play starts at the cached values')
+		t.update(500)
+		test.deepEqual(obj, {pos: {x: 50, y: -50}, scale: [50, -50], alpha: 50}, 'first play reaches the nested midpoints')
+		t.update(1000)
+		test.deepEqual(obj, {pos: {x: 100, y: -100}, scale: [100, -100], alpha: 100}, 'first play reaches the end values')
+		t.stop()
+
+		// The scene moved the nested properties in between plays.
+		obj.pos.x = 10
+		obj.pos.y = 20
+		obj.scale[0] = 5
+		obj.scale[1] = 15
+		obj.alpha = 50
+
+		// A plain replay reuses the cached nested start values.
+		t.start(0)
+		t.update(0)
+		test.deepEqual(
+			obj,
+			{pos: {x: 0, y: 0}, scale: [0, 0], alpha: 0},
+			'plain replay snaps nested properties back to the cached start',
+		)
+		t.update(500)
+		test.deepEqual(
+			obj,
+			{pos: {x: 50, y: -50}, scale: [50, -50], alpha: 50},
+			'plain replay midpoint comes from the cached nested start',
+		)
+		t.stop()
+
+		// Resampling adopts the moved nested values as the new start.
+		obj.pos.x = 10
+		obj.pos.y = 20
+		obj.scale[0] = 5
+		obj.scale[1] = 15
+		obj.alpha = 50
+		t.startFromCurrentValues(0)
+		t.update(0)
+		test.deepEqual(
+			obj,
+			{pos: {x: 10, y: 20}, scale: [5, 15], alpha: 50},
+			'resampled replay begins at the current nested values on the first frame',
+		)
+		t.update(250)
+		test.deepEqual(
+			obj,
+			{pos: {x: 32.5, y: -10}, scale: [28.75, -13.75], alpha: 62.5},
+			'resampled replay interpolates nested properties from the new start',
+		)
+		t.update(500)
+		test.deepEqual(
+			obj,
+			{pos: {x: 55, y: -40}, scale: [52.5, -42.5], alpha: 75},
+			'resampled replay reaches the nested midpoints',
+		)
+		t.update(750)
+		test.deepEqual(
+			obj,
+			{pos: {x: 77.5, y: -70}, scale: [76.25, -71.25], alpha: 87.5},
+			'resampled replay stays on the nested interpolation',
+		)
+		t.update(1000)
+		test.deepEqual(
+			obj,
+			{pos: {x: 100, y: -100}, scale: [100, -100], alpha: 100},
+			'resampled replay ends at the end values',
+		)
+
+		test.deepEqual(end, {pos: {x: 100, y: -100}, scale: [100, -100], alpha: 100}, 'the to() target is never modified')
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.startFromCurrentValues resamples start values on repeat'(test: Test): void {
+		// Scalar property: each repeat restarts from the sampled start.
+		const obj = {x: 0},
+			t = new TWEEN.Tween(obj).to({x: 100}, 100).repeat(1)
+
+		t.start(0)
+		t.update(100)
+		t.update(200)
+		t.stop()
+		test.equal(obj.x, 100, 'first play completes both iterations')
+
+		obj.x = 60
+		t.start(0)
+		t.update(0)
+		test.equal(obj.x, 0, 'plain repeat replay restarts from the cached start on the first frame')
+		t.update(50)
+		test.equal(obj.x, 50, 'plain repeat replay midpoint of the first iteration')
+		t.update(100)
+		test.equal(obj.x, 100, 'plain repeat replay end of the first iteration')
+		t.update(150)
+		test.equal(obj.x, 50, 'plain repeat replay midpoint of the repeated iteration')
+		t.update(200)
+		test.equal(obj.x, 100, 'plain repeat replay end of the repeated iteration')
+		t.stop()
+
+		obj.x = 40
+		t.startFromCurrentValues(0)
+		t.update(0)
+		test.equal(obj.x, 40, 'resampled repeat replay begins at the current value')
+		t.update(50)
+		test.equal(obj.x, 70, 'resampled repeat replay midpoint of the first iteration')
+		t.update(100)
+		test.equal(obj.x, 100, 'resampled repeat replay end of the first iteration')
+		t.update(150)
+		test.equal(obj.x, 70, 'resampled repeat replay midpoint of the repeated iteration')
+		t.update(200)
+		test.equal(obj.x, 100, 'resampled repeat replay end of the repeated iteration')
+
+		// Nested properties follow the same rule through the repeated iterations.
+		const nestedObj = {pos: {x: 0, y: 0}, alpha: 0},
+			nt = new TWEEN.Tween(nestedObj).to({pos: {x: 100, y: -100}, alpha: 100}, 100).repeat(1)
+
+		nt.start(0)
+		nt.update(100)
+		nt.update(200)
+		nt.stop()
+		test.deepEqual(nestedObj, {pos: {x: 100, y: -100}, alpha: 100}, 'nested first play completes both iterations')
+
+		nestedObj.pos.x = 10
+		nestedObj.pos.y = 20
+		nestedObj.alpha = 50
+		nt.startFromCurrentValues(0)
+		nt.update(0)
+		test.deepEqual(
+			nestedObj,
+			{pos: {x: 10, y: 20}, alpha: 50},
+			'resampled nested repeat replay begins at the current values',
+		)
+		nt.update(50)
+		test.deepEqual(
+			nestedObj,
+			{pos: {x: 55, y: -40}, alpha: 75},
+			'resampled nested repeat replay midpoint of the first iteration',
+		)
+		nt.update(100)
+		test.deepEqual(
+			nestedObj,
+			{pos: {x: 100, y: -100}, alpha: 100},
+			'resampled nested repeat replay end of the first iteration',
+		)
+		nt.update(150)
+		test.deepEqual(
+			nestedObj,
+			{pos: {x: 55, y: -40}, alpha: 75},
+			'resampled nested repeat replay midpoint of the repeated iteration',
+		)
+		nt.update(200)
+		test.deepEqual(
+			nestedObj,
+			{pos: {x: 100, y: -100}, alpha: 100},
+			'resampled nested repeat replay end of the repeated iteration',
+		)
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.startFromCurrentValues does not implicitly resample chained tweens'(test: Test): void {
+		const obj = {x: 0, y: 0},
+			t1 = new TWEEN.Tween(obj).to({x: 100}, 100),
+			t2 = new TWEEN.Tween(obj).to({y: 100}, 100)
+
+		t1.chain(t2)
+
+		// First pass moves the x property, then the chained tween moves y.
+		t1.start(0)
+		t1.update(0)
+		t1.update(100)
+		test.equal(obj.x, 100, 'first tween reaches its end value')
+		test.equal(t2.isPlaying(), true, 'the chained tween was started by the first one')
+		t2.update(100)
+		t2.update(200)
+		test.equal(obj.y, 100, 'the chained tween reaches its end value')
+		t1.stop()
+
+		// The scene moves the target before replaying the chain.
+		obj.x = 70
+		obj.y = 30
+
+		// Resampling the first tween only resamples the first tween.
+		t1.startFromCurrentValues(0)
+		t1.update(0)
+		test.equal(obj.x, 70, 'resampled first tween begins at the current x value')
+		t1.update(100)
+		test.equal(obj.x, 100, 'resampled first tween reaches its end value')
+		test.equal(t2.isPlaying(), true, 'the chain restarts the second tween')
+
+		// The chain restarts the second tween with a plain start, so it reuses its own cached start.
+		t2.update(100)
+		test.equal(obj.y, 0, 'the chained tween keeps its cached start and ignores the moved y value')
+		t2.update(150)
+		test.equal(obj.y, 50, 'the chained tween midpoint comes from its cached start')
+		t2.stop()
+
+		// An explicit startFromCurrentValues on the second tween does adopt the moved value.
+		obj.y = 30
+		t2.startFromCurrentValues(100)
+		t2.update(100)
+		test.equal(obj.y, 30, 'explicitly resampled chained tween begins at the current y value')
+		t2.update(150)
+		test.equal(obj.y, 65, 'explicitly resampled chained tween midpoint is measured from the new start')
+		t2.update(200)
+		test.equal(obj.y, 100, 'explicitly resampled chained tween reaches its end value')
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.startFromCurrentValues when the same instance rejoins a group'(test: Test): void {
+		const group = new TWEEN.Group(),
+			obj = {x: 0},
+			t = new TWEEN.Tween(obj).to({x: 100}, 1000)
+
+		// Adding the same instance twice does not duplicate it in the group.
+		group.add(t)
+		group.add(t)
+		test.equal(group.getAll().length, 1, 'the group holds the tween once')
+
+		// The group drives the first play to completion.
+		t.start(0)
+		group.update(0)
+		test.equal(obj.x, 0, 'group update applies the cached start on the first frame')
+		group.update(500)
+		test.equal(obj.x, 50, 'group update reaches the midpoint')
+		group.update(1000)
+		test.equal(obj.x, 100, 'group update reaches the end value')
+		test.equal(t.isPlaying(), false, 'the tween finished playing')
+		t.stop()
+
+		// Leave and rejoin the group after the scene moved the target.
+		obj.x = 250
+		group.remove(t)
+		group.add(t)
+		test.equal(group.getAll().length, 1, 'the tween is still a single group member after rejoining')
+
+		// A plain replay still reuses the cached start after rejoining.
+		t.start(0)
+		group.update(0)
+		test.equal(obj.x, 0, 'plain replay after rejoining snaps to the cached start')
+		group.update(500)
+		test.equal(obj.x, 50, 'plain replay after rejoining uses the cached midpoint')
+		group.update(1000)
+		test.equal(obj.x, 100, 'plain replay after rejoining reaches the end value')
+
+		// Resampling after rejoining adopts the current value.
+		group.remove(t)
+		group.add(t)
+		obj.x = 25
+		t.startFromCurrentValues(0)
+		group.update(0)
+		test.equal(obj.x, 25, 'resampled replay after rejoining begins at the current value')
+		group.update(500)
+		test.equal(obj.x, 62.5, 'resampled replay after rejoining midpoint is measured from the new start')
+		group.update(1000)
+		test.equal(obj.x, 100, 'resampled replay after rejoining reaches the end value')
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.startFromCurrentValues keeps callback order and values from the first frame to the end'(
+		test: Test,
+	): void {
+		const obj = {x: 0},
+			events: string[] = [],
+			t = new TWEEN.Tween(obj).to({x: 100}, 100).repeat(1)
+
+		t.onStart(() => events.push('start:' + obj.x))
+		t.onEveryStart(() => events.push('everyStart:' + obj.x))
+		t.onUpdate(() => events.push('update:' + obj.x))
+		t.onRepeat(() => events.push('repeat:' + obj.x))
+		t.onComplete(() => events.push('complete:' + obj.x))
+
+		obj.x = 40
+		t.startFromCurrentValues(0)
+
+		t.update(0)
+		t.update(50)
+		t.update(100)
+		t.update(150)
+		t.update(200)
+
+		test.deepEqual(
+			events,
+			[
+				'start:40',
+				'everyStart:40',
+				'update:40',
+				'update:70',
+				'update:100',
+				'repeat:100',
+				'everyStart:100',
+				'update:70',
+				'update:100',
+				'complete:100',
+			],
+			'onStart/onEveryStart/onUpdate/onRepeat/onComplete fire in order over the resampled play',
+		)
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.startFromCurrentValues does not resample other tweens or their targets'(test: Test): void {
+		// Two tweens on the same object: resampling one must not resample the other.
+		const sharedObj = {x: 0, y: 0},
+			sharedEnd = {x: 100},
+			tx = new TWEEN.Tween(sharedObj).to(sharedEnd, 100),
+			ty = new TWEEN.Tween(sharedObj).to({y: 100}, 100)
+
+		tx.start(0)
+		ty.start(0)
+		tx.update(50)
+		ty.update(50)
+		test.deepEqual(sharedObj, {x: 50, y: 50}, 'both tweens animate their own properties')
+		tx.stop()
+		ty.stop()
+
+		sharedObj.x = 80
+		sharedObj.y = 20
+		tx.startFromCurrentValues(0)
+		ty.start(0)
+		tx.update(0)
+		test.deepEqual(sharedObj, {x: 80, y: 20}, 'resampling tx leaves y untouched')
+		ty.update(0)
+		test.deepEqual(
+			sharedObj,
+			{x: 80, y: 0},
+			'plain ty replay uses its own cached y start, not the value resampled by tx',
+		)
+		tx.update(50)
+		ty.update(50)
+		test.deepEqual(sharedObj, {x: 90, y: 50}, 'both tweens continue on their own interpolations')
+		tx.update(100)
+		ty.update(100)
+		test.deepEqual(sharedObj, {x: 100, y: 100}, 'both tweens reach their end values')
+		test.deepEqual(sharedEnd, {x: 100}, 'the shared to() target is not modified')
+
+		// Two tweens sharing the same interpolation list keep their own lists.
+		const listEnd = {x: [100, 200]},
+			first = {x: 0},
+			second = {x: 0},
+			ta = new TWEEN.Tween(first).to(listEnd, 100),
+			tb = new TWEEN.Tween(second).to(listEnd, 100)
+
+		ta.start(0)
+		tb.start(0)
+		ta.update(100)
+		tb.update(100)
+		ta.stop()
+		tb.stop()
+		test.deepEqual(listEnd.x, [100, 200], 'the shared interpolation list is not modified by the first play')
+
+		first.x = 50
+		second.x = 250
+		ta.startFromCurrentValues(0)
+		tb.start(0)
+		ta.update(0)
+		test.equal(first.x, 50, 'resampled tween begins at its own current value')
+		tb.update(0)
+		test.equal(second.x, 0, 'plain tween keeps its own cached start')
+		ta.update(50)
+		tb.update(50)
+		test.equal(first.x, 50, 'resampled tween interpolates its own resampled list')
+		test.equal(second.x, 100, 'plain tween interpolates its own untouched list')
+		ta.update(100)
+		tb.update(100)
+		test.equal(first.x, 200, 'resampled tween reaches the final element')
+		test.equal(second.x, 200, 'plain tween reaches the final element')
+		test.deepEqual(listEnd.x, [100, 200], 'the shared interpolation list is still unmodified')
+		test.equal(listEnd.x.length, 2, 'the shared interpolation list keeps its length')
+
+		test.done()
+	},
+
+	'Test TWEEN.Tween.startFromCurrentValues with yoyo resamples the yoyo start base'(test: Test): void {
+		const obj = {x: 0},
+			t = new TWEEN.Tween(obj).to({x: 100}, 100).repeat(1).yoyo(true)
+
+		// First play goes forward then back to the original start.
+		t.start(0)
+		t.update(100)
+		t.update(150)
+		t.update(200)
+		test.equal(obj.x, 0, 'the first yoyo play returns to the original start')
+		t.stop()
+
+		obj.x = 35
+		t.start(0)
+		t.update(0)
+		test.equal(obj.x, 0, 'plain yoyo replay restarts from the cached start')
+		t.update(25)
+		test.equal(obj.x, 25, 'plain yoyo replay moves forward from the cached start')
+		t.update(100)
+		test.equal(obj.x, 100, 'plain yoyo replay reaches the end value')
+		t.update(200)
+		test.equal(obj.x, 0, 'plain yoyo replay returns to the cached start')
+		t.stop()
+
+		obj.x = 60
+		t.startFromCurrentValues(0)
+		t.update(0)
+		test.equal(obj.x, 60, 'resampled yoyo replay begins at the current value')
+		t.update(50)
+		test.equal(obj.x, 80, 'resampled yoyo replay moves toward the end value')
+		t.update(100)
+		test.equal(obj.x, 100, 'resampled yoyo replay reaches the end value')
+		t.update(150)
+		test.equal(obj.x, 80, 'resampled yoyo replay moves back toward the sampled start')
+		t.update(200)
+		test.equal(obj.x, 60, 'resampled yoyo replay returns to the sampled start')
+
+		test.done()
+	},
+
 	'Test TWEEN.Tween.onStart'(test: Test): void {
 		TWEEN.removeAll()
 
